@@ -35,8 +35,7 @@ function Icon({
     video: <> <rect x="2" y="3" width="20" height="14" rx="2" /> <path d="M8 21h8M12 17v4" /> </>,
     plus: <> <path d="M12 5v14M5 12h14" /> </>,
     copy: <> <rect x="9" y="9" width="13" height="13" rx="2" /> <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" /> </>,
-    users: <> <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" /> <circle cx="9" cy="7" r="4" />
-      <path d="M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75" /> </>,
+    users: <> <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" /> <circle cx="9" cy="7" r="4" /> <path d="M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75" /> </>,
     mic: <> <rect x="9" y="2" width="6" height="12" rx="3" /> <path d="M5 10v2a7 7 0 0 0 14 0v-2M12 19v3M8 22h8" /> </>,
     micOff: <> <path d="M9 9v3a3 3 0 0 0 5.12 2.12M15 9.34V5a3 3 0 0 0-5.94-.6" />
       <path d="M17 16.95A7 7 0 0 1 5 12v-2m14 0v2c0 .99-.2 1.93-.57 2.78" /> <path d="M12 19v3M8 22h8M2 2l20 20" />
@@ -81,6 +80,9 @@ export default function MeetingsPage() {
   const [isLogsOpen, setIsLogsOpen] = useState(false);
   const [isMicOn, setIsMicOn] = useState(true);
   const [isScreenSharing, setIsScreenSharing] = useState(false);
+  const [isCameraOn, setIsCameraOn] = useState(false);
+  const [cameraStream, setCameraStream] = useState(null);
+  const [remoteCameras, setRemoteCameras] = useState(new Map());
   const [selectedPeersForShare, setSelectedPeersForShare] = useState([]);
   const [showSharePicker, setShowSharePicker] = useState(false);
   const [showInviteModal, setShowInviteModal] = useState(false);
@@ -171,6 +173,20 @@ export default function MeetingsPage() {
           prev === peerId ? null : prev
         );
       }
+    };
+
+    mgr.onRemoteCamera = (peerId, stream) => {
+      setRemoteCameras(prev => {
+        const next = new Map(prev);
+
+        if (stream) {
+          next.set(peerId, stream);
+        } else {
+          next.delete(peerId);
+        }
+
+        return next;
+      });
     };
 
     mgr.onChatMessage = data => {
@@ -264,6 +280,9 @@ export default function MeetingsPage() {
 
     rtcRef.current = null;
 
+    setCameraStream(null);
+    setRemoteCameras(new Map());
+    setIsCameraOn(false);
     setRemoteScreens(new Map());
     setFocusedScreen(null);
     setScreenStream(null);
@@ -515,6 +534,15 @@ export default function MeetingsPage() {
         msg.type === MSG.SCREEN_SHARE &&
         msg.meeting_id === meetingIdRef.current
       ) {
+        const mgr = rtcRef.current;
+
+        if (mgr) {
+          mgr.setRemoteScreenSharing(
+            msg.from,
+            msg.sharing,
+            msg.stream_id || null
+          );
+        }
         if (msg.sharing) {
           showToast(
             `${peerNameMap[msg.from] || 'User'} started screen sharing`
@@ -915,6 +943,56 @@ export default function MeetingsPage() {
     setIsMicOn(newState);
   }, [isMicOn]);
 
+
+
+  const toggleCamera = useCallback(async () => {
+    const mgr = rtcRef.current;
+
+    if (!mgr) return;
+
+    if (isCameraOn) {
+      await mgr.stopCamera();
+      setCameraStream(null);
+      setIsCameraOn(false);
+      showToast('Camera turned off');
+      return;
+    }
+
+    try {
+      const cameras = await mgr.getCameraDevices();
+
+      console.log('[Available Cameras]', cameras);
+
+      if (!cameras || cameras.length === 0) {
+        showToast('No camera detected', 'error');
+        return;
+      }
+
+      // Use the default camera instead of specifically searching for DroidCam.
+      const selectedCamera = cameras[0];
+
+      console.log('[Selected Camera]', selectedCamera);
+
+      const stream = await mgr.startCamera(selectedCamera.deviceId);
+
+      if (!stream || !stream.getVideoTracks().length) {
+        showToast('Unable to access camera', 'error');
+        return;
+      }
+
+      setCameraStream(stream);
+      setIsCameraOn(true);
+
+      showToast('Camera connected successfully', 'success');
+
+    } catch (error) {
+      console.error('[Camera Error]', error);
+      showToast('Unable to access camera', 'error');
+    }
+
+  }, [isCameraOn, showToast]);
+
+
   const stopScreenShare = useCallback(() => {
     const mgr = rtcRef.current;
 
@@ -1105,7 +1183,7 @@ export default function MeetingsPage() {
                     <button onClick={() => handleDeclineInvite(inv)}
                       className="rounded-xl border border-slate-200 px-4 py-2.5 text-sm font-semibold text-slate-600 transition hover:bg-slate-50"
                     >
-                      Decline 
+                      Decline
                     </button>
 
                     <button onClick={() => handleAcceptInvite(inv)}
@@ -1147,9 +1225,9 @@ export default function MeetingsPage() {
                       <Icon name="plus" size={17} />
                     </span>
                     Create a meeting
-                  </button>
+                  </button> 
                 </div>
-
+      
               </div>
             </div>
 
@@ -1249,6 +1327,16 @@ export default function MeetingsPage() {
       </div>
     );
   }
+  console.log('[Camera Track Debug]', {
+    isCameraOn,
+    tracks: cameraStream?.getVideoTracks().map(track => ({
+      label: track.label,
+      enabled: track.enabled,
+      muted: track.muted,
+      readyState: track.readyState,
+      settings: track.getSettings()
+    }))
+  });
 
   return (
     <div className="fixed inset-0 z-40 flex flex-col overflow-hidden bg-slate-950 text-white">
@@ -1418,31 +1506,75 @@ export default function MeetingsPage() {
             </div>
           )}
 
-          {/* Participants when no screen is shared */}
-
-          {allScreens.size === 0 && (
-            <div className="absolute bottom-6 left-0 right-0 z-10 flex justify-center px-4">
+          {/* Live camera video tiles */}
+          {(cameraStream || remoteCameras.size > 0) && (
+            <div className="relative z-10 mt-3 flex w-full shrink-0 justify-center px-2 pb-1">
               <div className="flex max-w-full flex-wrap justify-center gap-3">
 
-                <ParticipantTile
-                  name={localUser?.username || 'You'}
-                  avatar={localUser?.avatar_path}
-                  muted={!isMicOn}
-                  isSelf
-                />
+                {cameraStream && (
+                  <div className="relative h-32 w-44 shrink-0 overflow-hidden rounded-xl border border-white/20 bg-slate-800 shadow-xl sm:h-36 sm:w-48">
+                    <VideoTile
+                      stream={cameraStream}
+                      label="You"
+                      muted
+                      mini
+                    />
 
-                {participants.map(p => (
-                  <ParticipantTile
-                    key={p.peerId}
-                    name={p.username}
-                    avatar={(allUsers || []).find(
-                      u => (u.id || u.device_id) === p.peerId
-                    )?.avatar_path}
-                  />
+                    <span className="absolute bottom-2 left-2 z-20 rounded bg-black/60 px-2 py-1 text-xs text-white">
+                      You
+                    </span>
+                  </div>
+                )}
+
+                {[...remoteCameras.entries()].map(([peerId, stream]) => (
+                  <div
+                    key={peerId}
+                    className="relative h-32 w-44 shrink-0 overflow-hidden rounded-xl border border-white/20 bg-slate-800 shadow-xl sm:h-36 sm:w-48"
+                  >
+                    <VideoTile
+                      stream={stream}
+                      label={peerNameMap[peerId] || 'User'}
+                      mini
+                    />
+
+                    <span className="absolute bottom-2 left-2 z-20 rounded bg-black/60 px-2 py-1 text-xs text-white">
+                      {peerNameMap[peerId] || 'User'}
+                    </span>
+                  </div>
                 ))}
+
               </div>
             </div>
           )}
+
+          {/* Participants when no screen is shared */}
+
+          {allScreens.size === 0 &&
+            !cameraStream &&
+            remoteCameras.size === 0 && (
+              <div className="relative z-10 mt-3 flex w-full shrink-0 justify-center px-2 pb-1">
+                <div className="flex max-w-full flex-wrap justify-center gap-3">
+
+                  <ParticipantTile
+                    name={localUser?.username || 'You'}
+                    avatar={localUser?.avatar_path}
+                    muted={!isMicOn}
+                    isSelf
+                  />
+
+                  {participants.map(p => (
+                    <ParticipantTile
+                      key={p.peerId}
+                      name={p.username}
+                      avatar={(allUsers || []).find(
+                        u => (u.id || u.device_id) === p.peerId
+                      )?.avatar_path}
+                    />
+                  ))}
+
+                </div>
+              </div>
+            )}
         </section>
 
         {/* Side panel */}
@@ -1676,6 +1808,13 @@ export default function MeetingsPage() {
             />
 
             <ControlButton
+              icon="video"
+              label={isCameraOn ? 'Camera off' : 'Camera on'}
+              active={isCameraOn}
+              onClick={toggleCamera}
+            />
+
+            <ControlButton
               icon="monitor"
               label={isScreenSharing ? 'Stop share' : 'Share'}
               active={isScreenSharing}
@@ -1771,24 +1910,39 @@ export default function MeetingsPage() {
   );
 }
 
-function VideoTile({
-  stream,
-  label,
-  muted = false,
-  mini = false,
-}) {
+function VideoTile({ stream, label, muted = false, mini = false }) {
   const videoRef = useRef(null);
 
   useEffect(() => {
-    if (videoRef.current && stream) {
-      videoRef.current.srcObject = stream;
-    }
+    const video = videoRef.current;
+    if (!video || !stream) return;
+
+    video.srcObject = stream;
+
+    video.play().catch(error => {
+      console.error('[VideoTile] Playback failed:', error);
+    });
+
+    return () => {
+      video.srcObject = null;
+    };
   }, [stream]);
 
   return (
     <div className="absolute inset-0 overflow-hidden bg-black">
-      <video ref={videoRef} autoPlay playsInline muted={muted} className="h-full w-full object-contain" />
-      {label && !mini && (<div className="absolute bottom-3 left-3 rounded-lg bg-black/60 px-3 py-1.5 text-xs font-medium text-white backdrop-blur"> {label} </div>)}
+      <video
+        ref={videoRef}
+        autoPlay
+        playsInline
+        muted={muted}
+        className="h-full w-full object-cover"
+      />
+
+      {label && !mini && (
+        <div className="absolute bottom-3 left-3 rounded-lg bg-black/60 px-3 py-1.5 text-xs font-medium text-white">
+          {label}
+        </div>
+      )}
     </div>
   );
 }

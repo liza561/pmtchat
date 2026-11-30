@@ -340,11 +340,47 @@ pub fn mark_message_read(state: State<AppState>, message_id: String) -> Result<(
 }
 
 #[tauri::command]
-pub fn mark_messages_read_from_peer(state: State<AppState>, peer_id: String) -> Result<(), String> {
-    state
+pub fn mark_messages_read_from_peer(
+    app: AppHandle,
+    state: State<AppState>,
+    peer_id: String,
+) -> Result<(), String> {
+    let ids: Vec<String> = state
         .db
-        .mark_messages_read_from_peer(&state.device_id, &peer_id)
-        .map_err(|e| e.to_string())
+        .get_messages_between(&state.device_id, &peer_id, 1000)
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .filter(|message| {
+            message.sender_id == peer_id
+                && message.receiver_id == state.device_id
+                && !message.is_read
+        })
+        .map(|message| message.id)
+        .collect();
+        state.db
+            .mark_messages_read_from_peer(&state.device_id, &peer_id)
+            .map_err(|e| e.to_string())?;
+
+    for message_id in ids {
+        let receipt = SignalingMessage::ReadReceipt {
+            from: state.device_id.clone(),
+            to: peer_id.clone(),
+            message_id: message_id.clone(),
+        };
+
+        state.signaling.send_message(&peer_id, &receipt)
+            .map_err(|e| e.to_string())?;
+
+        let _ = app.emit(
+            "message-read-updated",
+            serde_json::json!({
+                "message_id": message_id,
+                "peer_id": peer_id,
+            }),
+        );
+    }
+
+    Ok(())
 }
 
 #[tauri::command]
@@ -448,8 +484,19 @@ pub fn start_discovery<R: Runtime>(
                             let _ = app_clone.emit("peer-updated", peer);
                         }
                         DiscoveryEvent::PeerLost { device_id } => {
-                            let _ = app_clone
-                                .emit("peer-lost", serde_json::json!({ "device_id": device_id }));
+                            if let Err(e) = db.update_user_online_status(&device_id, false) {
+                                eprintln!(
+                                    "[Presence] Failed to mark {} offline: {}",
+                                    device_id, e
+                                );
+                            } else {
+                                println!("[Presence] {} is now offline", device_id);
+                            }
+
+                            let _ = app_clone.emit(
+                                "peer-lost",
+                                serde_json::json!({ "device_id": device_id }),
+                            );
                         }
                     },
                     Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
@@ -503,6 +550,34 @@ pub fn start_signaling<R: Runtime>(
         loop {
             match receiver.recv_timeout(std::time::Duration::from_millis(500)) {
                 Ok(msg) => match &msg {
+                    SignalingMessage::DeliveryAck {
+                        from,
+                        to,
+                        message_id,
+                    } => {
+                        if to != &local_device_id {
+                            continue;
+                        }
+
+                        match db.mark_message_delivered(message_id) {
+                            Ok(_) => {
+                                let _ = app_clone.emit(
+                                    "message-delivery-updated",
+                                    serde_json::json!({
+                                        "message_id": message_id,
+                                        "from": from,
+                                        "status": "delivered",
+                                    }),
+                                );
+                            }
+                            Err(e) => {
+                                eprintln!(
+                                    "[Pingo] Failed to update delivery status for {}: {}",
+                                    message_id, e
+                                );
+                            }
+                        }
+                    }
                     SignalingMessage::ChatMessage {
                         from,
                         id,
@@ -616,8 +691,22 @@ pub fn start_signaling<R: Runtime>(
                         emoji,
                         action,
                     } => {
-                        if to.as_str() != local_device_id.as_str() {
-                            continue;
+                        if conversation_type == "dm" {
+                            if to.as_str() != local_device_id.as_str() {
+                                continue;
+                            }
+                        } else if conversation_type == "group" {
+                            if to.as_str() != local_device_id.as_str() {
+                                continue;
+                            }
+
+                            let is_member = db.get_group_members(&conversation_id)
+                                .map(|members| members.iter().any(|m| m.user_id == local_device_id))
+                                .unwrap_or(false);
+
+                            if !is_member {
+                                continue;
+                            }
                         }
 
                         
@@ -690,6 +779,51 @@ pub fn start_signaling<R: Runtime>(
                             }
                         }
                     }
+
+
+                    SignalingMessage::GroupMessageEdited {
+                        from,
+                        to,
+                        group_id,
+                        message_id,
+                        content,
+                    } => {
+                        if to.as_str() != local_device_id.as_str() {
+                            continue;
+                        }
+
+                        let is_member = db.get_group_members(&group_id)
+                            .map(|members| members.iter().any(|m| m.user_id == local_device_id))
+                            .unwrap_or(false);
+
+                        if !is_member {
+                            continue;
+                        }
+
+                        match db.edit_group_message(&message_id, &content) {
+                            Ok(_) => {
+                                println!(
+                                    "[GROUP EDIT] Updated message {} from {}",
+                                    message_id, from
+                                );
+
+                                let _ = app_clone.emit(
+                                    "message-edited",
+                                    serde_json::json!({
+                                        "message_id": message_id,
+                                        "content": content,
+                                        "conversation_type": "group",
+                                        "conversation_id": group_id,
+                                    }),
+                                );
+                            }
+                            Err(e) => {
+                                eprintln!("[GROUP EDIT] Failed: {}", e);
+                            }
+                        }
+                    }
+
+
                     SignalingMessage::ProfileUpdate {
                         from,
                         username,
@@ -828,6 +962,8 @@ pub fn start_signaling<R: Runtime>(
                             message_type: message_type.clone(),
                             created_at: timestamp.clone(),
                             reply_to: reply_to.clone(),
+                            mentions: Vec::new(),
+                            mention_everyone: false,
                         };
                         match db.send_group_message(&gmsg) {
                             Ok(_) => {
@@ -901,6 +1037,47 @@ pub fn start_signaling<R: Runtime>(
                             }),
                         );
                     }
+                    SignalingMessage::Typing {
+                        from,
+                        to,
+                        conversation_type,
+                        conversation_id,
+                        is_typing,
+                    } => {
+                        if to.as_str() != local_device_id.as_str() {
+                            continue;
+                        }
+
+                        if conversation_type == "group" {
+                            let is_member = db
+                                .get_group_members(&conversation_id)
+                                .map(|members| {
+                                    members.iter().any(|m| m.user_id == local_device_id)
+                                })
+                                .unwrap_or(false);
+
+                            if !is_member {
+                                continue;
+                            }
+                        }
+
+                        let local_conversation_id = if conversation_type == "dm" {
+                            from.clone()
+                        } else {
+                            conversation_id.clone()
+                        };
+
+                        let _ = app_clone.emit(
+                            "typing-updated",
+                            serde_json::json!({
+                                "from": from,
+                                "conversation_type": conversation_type,
+                                "conversation_id": local_conversation_id,
+                                "is_typing": is_typing,
+                            }),
+                        );
+                    },
+
                     _ => {
                         let _ = app_clone.emit("signaling-message", &msg);
                     }
@@ -930,6 +1107,195 @@ pub fn send_signaling_message(
     message: SignalingMessage,
 ) -> Result<(), String> {
     state.signaling.send_message(&peer_id, &message)
+}
+
+
+
+
+
+#[tauri::command]
+pub fn send_typing(
+    state: State<AppState>,
+    peer_id: String,
+    conversation_type: String,
+    conversation_id: String,
+    is_typing: bool,
+) -> Result<(), String> {
+    let from = state.device_id.clone();
+
+    println!(
+        "[Typing SEND] from={} type={} conversation={} is_typing={}",
+        from, conversation_type, conversation_id, is_typing
+    );
+
+    // GROUP CHAT: Send typing event to every group member.
+    if conversation_type == "group" {
+        let members = state
+            .db
+            .get_group_members(&conversation_id)
+            .map_err(|e| e.to_string())?;
+
+        let mut sent = 0;
+
+        for member in members {
+            if member.user_id == from {
+                continue;
+            }
+
+            let message = SignalingMessage::Typing {
+                from: from.clone(),
+                to: member.user_id.clone(),
+                conversation_type: "group".to_string(),
+                conversation_id: conversation_id.clone(),
+                is_typing,
+            };
+
+            match state.signaling.send_message(&member.user_id, &message) {
+                Ok(()) => {
+                    sent += 1;
+                    println!(
+                        "[GROUP TYPING SUCCESS] sent to {}",
+                        member.user_id
+                    );
+                }
+                Err(e) => {
+                    println!(
+                        "[GROUP TYPING] Initial send failed for {}: {}",
+                        member.user_id, e
+                    );
+
+                    // Retry using the discovered LAN peer.
+                    if let Some(peer) = state
+                        .discovery
+                        .get_peers()
+                        .into_iter()
+                        .find(|p| p.device_id == member.user_id && p.is_online)
+                    {
+                        if let Err(e) = state.signaling.register_peer(
+                            &member.user_id,
+                            &peer.ip_address,
+                            peer.port,
+                        ) {
+                            eprintln!(
+                                "[GROUP TYPING] Registration failed for {}: {}",
+                                member.user_id, e
+                            );
+                            continue;
+                        }
+
+                        match state.signaling.send_message(&member.user_id, &message) {
+                            Ok(()) => {
+                                sent += 1;
+                                println!(
+                                    "[GROUP TYPING SUCCESS AFTER REGISTER] {}",
+                                    member.user_id
+                                );
+                            }
+                            Err(e) => {
+                                eprintln!(
+                                    "[GROUP TYPING FAILED] {}: {}",
+                                    member.user_id, e
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        println!(
+            "[GROUP TYPING] Delivered to {}/{} other members",
+            sent,
+            sent
+        );
+
+        return Ok(());
+    }
+
+    // DIRECT MESSAGE: Preserve existing one-to-one behavior.
+    if conversation_type == "dm" {
+        let message = SignalingMessage::Typing {
+            from: from.clone(),
+            to: peer_id.clone(),
+            conversation_type,
+            conversation_id,
+            is_typing,
+        };
+
+        match state.signaling.send_message(&peer_id, &message) {
+            Ok(()) => {
+                println!("[Typing SEND SUCCESS] peer={}", peer_id);
+                return Ok(());
+            }
+            Err(e) => {
+                println!("[Typing] Initial send failed for {}: {}", peer_id, e);
+            }
+        }
+
+        if let Some(peer) = state
+            .discovery
+            .get_peers()
+            .into_iter()
+            .find(|p| p.device_id == peer_id && p.is_online)
+        {
+            state.signaling.register_peer(
+                &peer_id,
+                &peer.ip_address,
+                peer.port,
+            )?;
+
+            state.signaling.send_message(&peer_id, &message)?;
+            println!("[Typing SEND SUCCESS AFTER REGISTER] peer={}", peer_id);
+            return Ok(());
+        }
+
+        return Err(format!(
+            "Peer {} is not currently available on LAN",
+            peer_id
+        ));
+    }
+
+    Err("Invalid conversation type".into())
+}
+
+
+
+#[tauri::command]
+pub fn save_chat_draft(
+    state: State<AppState>,
+    conversation_type: String,
+    conversation_id: String,
+    content: String,
+) -> Result<(), String> {
+    state.db.save_draft(
+        &conversation_type,
+        &conversation_id,
+        &content,
+    ).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn get_chat_draft(
+    state: State<AppState>,
+    conversation_type: String,
+    conversation_id: String,
+) -> Result<Option<String>, String> {
+    state.db.get_draft(
+        &conversation_type,
+        &conversation_id,
+    ).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn delete_chat_draft(
+    state: State<AppState>,
+    conversation_type: String,
+    conversation_id: String,
+) -> Result<(), String> {
+    state.db.delete_draft(
+        &conversation_type,
+        &conversation_id,
+    ).map_err(|e| e.to_string())
 }
 
 // ============ ENCRYPTION COMMANDS ============
@@ -1540,6 +1906,10 @@ pub struct SendGroupMsgInput {
     pub content: String,
     pub message_type: Option<String>,
     pub reply_to: Option<String>,
+    #[serde(default)]
+    pub mentions: Vec<String>,
+    #[serde(default)]
+    pub mention_everyone: bool,
 }
 
 #[tauri::command]
@@ -1561,6 +1931,8 @@ pub fn send_group_message(
         message_type: input.message_type.unwrap_or_else(|| "text".into()),
         created_at: now(),
         reply_to: input.reply_to.clone(),
+        mentions: Vec::new(),
+        mention_everyone: false,
     };
     state
         .db
@@ -1670,36 +2042,44 @@ pub fn toggle_message_reaction(
     };
 
 
-    
+        
+        
     if conversation_type == "dm" {
-        eprintln!(
-            "[REACTION SEND] Target: {}, From: {}, Message: {}, Action: {}",
-            conversation_id,
-            from,
-            message_id,
-            action
-        );
+        state.signaling
+            .send_message(&conversation_id, &event)
+            .map_err(|e| format!("Reaction saved locally, but delivery failed: {}", e))?;
+    } else if conversation_type == "group" {
+        let members = state.db
+            .get_group_members(&conversation_id)
+            .map_err(|e| e.to_string())?;
 
-        match state.signaling.send_message(&conversation_id, &event) {
-            Ok(_) => {
-                eprintln!(
-                    "[REACTION SEND] Signaling send succeeded to {}",
-                    conversation_id
-                );
+        for member in members {
+            if member.user_id == from {
+                continue;
             }
-            Err(e) => {
-                eprintln!(
-                    "[REACTION SEND FAILED] Target: {}, Error: {}",
-                    conversation_id,
-                    e
-                );
 
-                return Err(format!(
-                    "Reaction saved locally, but delivery failed: {}",
-                    e
-                ));
+            let group_event = SignalingMessage::MessageReaction {
+                from: from.clone(),
+                to: member.user_id.clone(),
+                message_id: message_id.clone(),
+                conversation_type: "group".to_string(),
+                conversation_id: conversation_id.clone(),
+                emoji: emoji.clone(),
+                action: action.to_string(),
+            };
+
+            if let Err(e) = state.signaling.send_message(
+                &member.user_id,
+                &group_event,
+            ) {
+                eprintln!(
+                    "[GROUP REACTION] Failed to send to {}: {}",
+                    member.user_id, e
+                );
             }
         }
+    } else {
+        return Err("Invalid conversation type".into());
     }
 
 
@@ -1805,6 +2185,7 @@ pub fn delete_message(state: State<AppState>, message_id: String) -> Result<(), 
         .map_err(|e| e.to_string())
 }
 
+
 #[tauri::command]
 pub fn edit_message(
     app: tauri::AppHandle,
@@ -1812,36 +2193,106 @@ pub fn edit_message(
     message_id: String,
     content: String,
 ) -> Result<(), String> {
-    // Find the original message to identify its recipient
+    use tauri::Emitter;
+
+    // First check whether this is a group message.
+    if let Some(group_message) = state
+        .db
+        .get_groups(&state.device_id)
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find_map(|group| {
+            state.db
+                .get_group_messages(&group.id, i32::MAX)
+                .ok()?
+                .into_iter()
+                .find(|m| m.id == message_id)
+        })
+    {
+        if group_message.sender_id != state.device_id {
+            return Err("You can only edit your own messages".into());
+        }
+
+        let group_id = group_message.group_id.clone();
+
+        state.db
+            .edit_group_message(&message_id, &content)
+            .map_err(|e| e.to_string())?;
+
+        let event = SignalingMessage::GroupMessageEdited {
+            from: state.device_id.clone(),
+            to: String::new(),
+            group_id: group_id.clone(),
+            message_id: message_id.clone(),
+            content: content.clone(),
+        };
+
+        let members = state.db
+            .get_group_members(&group_id)
+            .map_err(|e| e.to_string())?;
+
+        for member in members {
+            if member.user_id == state.device_id {
+                continue;
+            }
+
+            let mut outgoing = event.clone();
+
+            if let SignalingMessage::GroupMessageEdited { to, .. } = &mut outgoing {
+                *to = member.user_id.clone();
+            }
+
+            if let Err(e) = state.signaling.send_message(&member.user_id, &outgoing) {
+                eprintln!(
+                    "[GROUP EDIT] Failed to send edit to {}: {}",
+                    member.user_id, e
+                );
+            }
+        }
+
+        let _ = app.emit(
+            "message-edited",
+            serde_json::json!({
+                "message_id": message_id,
+                "content": content,
+                "conversation_type": "group",
+                "conversation_id": group_id,
+            }),
+        );
+
+        return Ok(());
+    }
+
+    // Existing DM edit behavior.
     let mut message = None;
+
     for user in state.db.get_all_users().map_err(|e| e.to_string())? {
         if user.id == state.device_id {
             continue;
         }
 
-        let messages = state
-            .db
+        let messages = state.db
             .get_messages_between(&state.device_id, &user.id, i32::MAX)
             .map_err(|e| e.to_string())?;
+
         if let Some(found) = messages.into_iter().find(|m| m.id == message_id) {
             message = Some(found);
             break;
         }
     }
+
     let message = message.ok_or_else(|| "Message not found".to_string())?;
 
-    // Save the edited message locally
-    state
-        .db
+    if message.sender_id != state.device_id {
+        return Err("You can only edit your own messages".into());
+    }
+
+    state.db
         .edit_message(&message_id, &content)
         .map_err(|e| e.to_string())?;
 
-    // Send edit to the other device
-    let recipient_id = if message.sender_id == state.device_id {
-        message.receiver_id.clone()
-    } else {
-        message.sender_id.clone()
-    };
+    let recipient_id = message.receiver_id.clone();
+
     let edit_event = SignalingMessage::MessageEdited {
         from: state.device_id.clone(),
         to: recipient_id.clone(),
@@ -1849,13 +2300,9 @@ pub fn edit_message(
         content: content.clone(),
     };
 
-    state
-        .signaling
+    state.signaling
         .send_message(&recipient_id, &edit_event)
         .map_err(|e| e.to_string())?;
-
-    // Notify local React UI
-    use tauri::Emitter;
 
     let _ = app.emit(
         "message-edited",
@@ -1867,6 +2314,7 @@ pub fn edit_message(
 
     Ok(())
 }
+
 
 #[tauri::command]
 pub fn delete_all_messages_with_peer(

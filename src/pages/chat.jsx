@@ -72,7 +72,6 @@ export default function ChatPage() {
     const { localUser, deviceId, peers, allUsers, unreadCounts, lastMessages, clearUnread, refreshLastMessages, fileServerPort, flushPendingMessages, setActiveChatPeerId, } = useAppContext();
     const chat = useChat();
     const [messageReactions, setMessageReactions] = useState({});
-    console.log("[ChatPage] loaded:", import.meta.url, typeof messageReactions);
     const groupsHook = useGroups();
     const [search, setSearch] = useState('');
     const [tab, setTab] = useState('dm'); // 'dm' | 'groups'
@@ -95,6 +94,302 @@ export default function ChatPage() {
     const [groupMembers, setGroupMembers] = useState([]);
     const [showGroupInfo, setShowGroupInfo] = useState(false);
     const [groupLastMessages, setGroupLastMessages] = useState({}); // groupId -> { content, message_type, created_at, sender_name }
+    const [typingUsers, setTypingUsers] = useState({});
+    const [mentionQuery, setMentionQuery] = useState(null);
+    const [selectedMentions, setSelectedMentions] = useState([]);
+    const [mentionEveryone, setMentionEveryone] = useState(false);
+    const [inputText, setInputText] = useState('');
+    const [peerPresence, setPeerPresence] = useState(null);
+
+    const mentionCandidates = (groupMembers || []).filter(member => {
+        const name = member.username || member.display_name || member.name || "";
+        return name.toLowerCase().includes(
+            (mentionQuery || "").toLowerCase()
+        );
+    });
+    
+
+    const handleGroupInputChange = (e) => {
+        const value = e.target.value;
+        setGroupMessage(value);
+
+        const match = value.match(/(?:^|\s)@([^\s@]*)$/);
+        setMentionQuery(match ? match[1] : null);
+
+        notifyTyping(value);
+    };
+
+    const handleGroupMessageChange = (e) => {
+        const value = e.target.value;
+        setGroupMessage(value);
+
+        const match = value.match(/(?:^|\s)@([^\s@]*)$/);
+        setMentionQuery(match ? match[1] : null);
+    };
+
+    const activePeer = chat.activePeer;
+
+    useEffect(() => {
+        if (!activePeer?.device_id) return;
+
+        let cancelled = false;
+
+        api.getUserPresence(activePeer.device_id)
+            .then(user => {
+                if (!cancelled) setPeerPresence(user);
+            })
+            .catch(console.error);
+
+        return () => {
+            cancelled = true;
+        };
+    }, [activePeer?.device_id]);
+
+    const markPeerMessagesRead = async (peerId) => {
+        if (!peerId) return;
+
+        try {
+            await api.markMessagesReadFromPeer(peerId);
+
+            setMessages(prev =>
+                prev.map(msg =>
+                    msg.sender_id === peerId
+                        ? { ...msg, is_read: true }
+                        : msg
+                )
+            );
+
+            await api.sendReadReceipt(peerId);
+        } catch (error) {
+            console.error("Failed to mark messages read:", error);
+        }
+    };
+
+    useEffect(() => {
+        let unlisten;
+
+        api.onTypingUpdated((event) => {
+            console.log("[TYPING] Received event:", event);
+
+            const conversationId =
+                event.conversation_type === "dm"
+                    ? event.from
+                    : event.conversation_id;
+
+            const key = `${event.conversation_type}:${conversationId}`;
+
+            setTypingUsers((prev) => {
+                const current = prev[key] || {};
+
+                const updated = { ...current };
+
+                if (event.is_typing) {
+                    updated[event.from] = true;
+                } else {
+                    delete updated[event.from];
+                }
+
+                return {
+                    ...prev,
+                    [key]: updated,
+                };
+            });
+        }).then((fn) => {
+            unlisten = fn;
+        }).catch(console.error);
+
+        return () => unlisten?.();
+    }, []);
+
+
+    useEffect(() => {
+        let unlisten;
+
+        api.onReadReceipt((event) => {
+            setMessages(prev => prev.map(msg =>
+                msg.receiver_id === event.from
+                    ? { ...msg, is_read: true }
+                    : msg
+            ));
+        }).then(fn => {
+            unlisten = fn;
+        });
+
+        return () => unlisten?.();
+    }, []);
+
+    useEffect(() => {
+        let unlisten;
+
+        api.onPresenceUpdated((event) => {
+            setUsers((prev) =>
+                prev.map((user) =>
+                    user.id === event.device_id
+                        ? {
+                            ...user,
+                            is_online: event.is_online,
+                            last_seen: event.last_seen,
+                        }
+                        : user
+                )
+            );
+        }).then((fn) => {
+            unlisten = fn;
+        });
+
+        return () => unlisten?.();
+    }, []);
+
+    const draftType = activeGroup ? "group" : "dm";
+
+    const draftId = activeGroup
+        ? activeGroup.id
+        : activePeer?.device_id;
+
+    useEffect(() => {
+        if (!draftId) return;
+
+        let cancelled = false;
+
+        api.getChatDraft(draftType, draftId)
+            .then((draft) => {
+                if (!cancelled) {
+                    setInputText(draft ?? "");
+                }
+            })
+            .catch(console.error);
+
+        return () => {
+            cancelled = true;
+        };
+    }, [draftType, draftId]);
+
+    useEffect(() => {
+        if (!draftId) return;
+
+        const timeout = setTimeout(() => {
+            api.saveChatDraft(
+                draftType,
+                draftId,
+                inputText
+            ).catch(console.error);
+        }, 400);
+
+        return () => clearTimeout(timeout);
+    }, [inputText, draftType, draftId]);
+
+
+
+    const typingTimeoutRef = useRef(null);
+    const typingActiveRef = useRef(false);
+    const typingConversationRef = useRef(null);
+
+    const notifyTyping = async (value) => {
+        const isTyping = Boolean(value.trim());
+
+        const conversation = activeGroup
+            ? {
+                key: `group:${activeGroup.id}`,
+                type: "group",
+                id: activeGroup.id,
+                recipients: null,
+            }
+            : activePeer
+                ? {
+                    key: `dm:${activePeer.device_id}`,
+                    type: "dm",
+                    id: activePeer.device_id,
+                    recipients: [activePeer.device_id],
+                }
+                : null;
+
+        if (!conversation) return;
+
+        const sendGroupTyping = async (typing) => {
+            const members = await api.getGroupMembers(conversation.id);
+
+            const recipients = members.filter(
+                (member) => member.user_id !== deviceId
+            );
+
+            await Promise.allSettled(
+                recipients.map((member) =>
+                    api.sendTyping(
+                        member.user_id,
+                        "group",
+                        conversation.id,
+                        typing
+                    )
+                )
+            );
+        };
+
+        const sendTyping = async (typing) => {
+            if (conversation.type === "group") {
+                await sendGroupTyping(typing);
+            } else {
+                await api.sendTyping(
+                    conversation.id,
+                    "dm",
+                    conversation.id,
+                    typing
+                );
+            }
+        };
+
+        // If conversation changed, stop typing in the previous conversation.
+        if (
+            typingConversationRef.current &&
+            typingConversationRef.current !== conversation.key
+        ) {
+            clearTimeout(typingTimeoutRef.current);
+            typingActiveRef.current = false;
+        }
+
+        typingConversationRef.current = conversation.key;
+
+        clearTimeout(typingTimeoutRef.current);
+
+        if (isTyping && !typingActiveRef.current) {
+            typingActiveRef.current = true;
+            sendTyping(true).catch(console.error);
+        }
+
+        if (!isTyping && typingActiveRef.current) {
+            typingActiveRef.current = false;
+            sendTyping(false).catch(console.error);
+            return;
+        }
+
+        if (isTyping) {
+            typingTimeoutRef.current = setTimeout(() => {
+                if (!typingActiveRef.current) return;
+
+                typingActiveRef.current = false;
+                sendTyping(false).catch(console.error);
+            }, 2000);
+        }
+    };
+
+
+
+    useEffect(() => {
+        let unlisten;
+
+        api.onMessageReadUpdated((event) => {
+            setMessages((prev) =>
+                prev.map((message) =>
+                    message.id === event.message_id
+                        ? { ...message, is_read: true }
+                        : message
+                )
+            );
+        }).then((fn) => {
+            unlisten = fn;
+        });
+
+        return () => unlisten?.();
+    }, []);
 
     useEffect(() => {
         let cancelled = false;
@@ -166,7 +461,6 @@ export default function ChatPage() {
 
     const messagesEndRef = useRef(null);
     const fileInputRef = useRef(null);
-    const [inputText, setInputText] = useState('');
     const [dragOver, setDragOver] = useState(false);
     const [lightbox, setLightbox] = useState(null); // { url, fileName }
     const [toasts, setToasts] = useState([]); // toast notifications
@@ -190,33 +484,26 @@ export default function ChatPage() {
 
         const setupListener = async () => {
             try {
-                const unsubscribe = await api.onMessageEdited((data) => {
-                    if (cancelled) return;
+                const unsubscribe = await api.onMessageEdited((event) => {
+                    const { message_id, content, conversation_type, conversation_id } = event;
 
-                    const { message_id, content } = data || {};
-
-                    if (!message_id) return;
-
-                    console.log("[MESSAGE EDITED EVENT]", data);
-
-                    setChats(previousChats =>
-                        previousChats.map(chat => ({
-                            ...chat,
-                            messages: (chat.messages || []).map(message =>
+                    if (conversation_type === 'group') {
+                        setGroupMessages(prev =>
+                            prev.map(message =>
                                 message.id === message_id
-                                    ? { ...message, content }
+                                    ? { ...message, content, is_edited: true }
                                     : message
-                            ),
-                        }))
-                    );
-
-                    setGroupMessages(previousMessages =>
-                        previousMessages.map(message =>
-                            message.id === message_id
-                                ? { ...message, content }
-                                : message
-                        )
-                    );
+                            )
+                        );
+                    } else {
+                        chat.setMessages(prev =>
+                            prev.map(message =>
+                                message.id === message_id
+                                    ? { ...message, content, is_edited: true }
+                                    : message
+                            )
+                        );
+                    }
                 });
 
                 if (cancelled) {
@@ -423,8 +710,14 @@ export default function ChatPage() {
                 await loadReactions();
 
                 const unsubscribe = await api.onMessageReactionReceived(
-                    async (reaction) => {
+                    async (event) => {
                         if (cancelled) return;
+
+                        // Tauri listen() delivers data inside event.payload
+                        const reaction = event?.payload ?? event;
+
+                        console.log("[REACTION] Incoming event:", event);
+                        console.log("[REACTION] Payload:", reaction);
 
                         if (!reaction?.message_id) return;
 
@@ -432,19 +725,22 @@ export default function ChatPage() {
                             reaction.conversation_type !== conversationType ||
                             reaction.conversation_id !== conversationId
                         ) {
+                            console.log("[REACTION] Ignored conversation mismatch:", {
+                                received: reaction.conversation_id,
+                                current: conversationId,
+                                receivedType: reaction.conversation_type,
+                                currentType: conversationType,
+                            });
                             return;
                         }
 
-                        console.log(
-                            "[REACTION] Received:",
-                            reaction
-                        );
+                        console.log("[REACTION] Received:", reaction);
 
                         // SQLite is the source of truth.
-                        // Reload the complete reaction state.
                         await loadReactions();
                     }
                 );
+
 
                 if (cancelled) {
                     unsubscribe?.();
@@ -650,7 +946,7 @@ export default function ChatPage() {
         try {
             const msgs = await api.getGroupMessages(group.id, 200);
             const port = fileServerPort || await api.getFileServerPort().catch(() => 0);
-            const chronological = (msgs || []).slice().reverse().map(m => {
+            const chronological = (msgs || []).slice().map(m => {
                 try {
                     if (m.message_type === 'image' || m.message_type === 'video' || m.message_type === 'file') {
                         const info = JSON.parse(m.content);
@@ -760,12 +1056,32 @@ export default function ChatPage() {
         if (!text || !activeGroup) return;
 
         if (editingMessage) {
-            setGroupMessages(prev => prev.map(message => message.id === editingMessage.id ? { ...message, content: text } : message));
-            setEditingMessage(null);
-            setInputText('');
-            showToast('Message updated', 'success');
-            return;
+            try {
+                await api.editMessage(
+                    editingMessage.id,
+                    text
+                );
+
+                setGroupMessages(prev =>
+                    prev.map(message =>
+                        message.id === editingMessage.id
+                            ? { ...message, content: text, is_edited: true }
+                            : message
+                    )
+                );
+
+                setEditingMessage(null);
+                setInputText('');
+
+                showToast('Message updated', 'success');
+                return;
+            } catch (error) {
+                console.error('[GROUP EDIT] Failed:', error);
+                showToast('Could not edit group message', 'error');
+                return;
+            }
         }
+
 
         const reply = replyingTo
             ? {
@@ -798,17 +1114,34 @@ export default function ChatPage() {
                         message_type: 'text',
                         created_at: msg.created_at,
                         sender_name: msg.sender_name,
+                        mentions: selectedMentions,
+                        mention_everyone: mentionEveryone,
                     },
                 }));
             }
 
+            // Reset reply and mention state after successful send
             setReplyingTo(null);
+            setSelectedMentions([]);
+            setMentionEveryone(false);
+            setMentionQuery(null);
         } catch (e) {
             console.error('Failed to send group message:', e);
             setInputText(text);
         }
-    }, [inputText, activeGroup, replyingTo, editingMessage, showToast]);
-
+    }, [inputText,
+        activeGroup,
+        replyingTo,
+        editingMessage,
+        showToast,
+        selectedMentions,
+        mentionEveryone,
+    ]);
+    console.log('[MENTION RESET]', {
+        selectedMentions,
+        mentionEveryone,
+        mentionQuery
+    });
     const groupFileInputRef = useRef(null);
     const handleGroupFileSelect = useCallback(async (e) => {
         const file = e.target.files?.[0];
@@ -1763,7 +2096,6 @@ export default function ChatPage() {
         return () => { unsub.then?.(fn => fn?.()); };
     }, []);
 
-    const activePeer = chat.activePeer;
     const isOnline = activePeer && peerIpMap[activePeer.device_id];
 
     useEffect(() => {
@@ -1868,7 +2200,27 @@ export default function ChatPage() {
         originalSender?.username ||
         'Unknown';
 
+    function formatLastSeen(value) {
+        if (!value) return "";
 
+        const date = new Date(value);
+
+        if (Number.isNaN(date.getTime())) return "";
+
+        const diff = Math.max(0, Date.now() - date.getTime());
+        const minutes = Math.floor(diff / 60000);
+
+        if (minutes < 1) return "just now";
+        if (minutes < 60) return `${minutes} minutes ago`;
+
+        const hours = Math.floor(minutes / 60);
+
+        if (hours < 24) return `${hours} hours ago`;
+
+        const days = Math.floor(hours / 24);
+
+        return `${days} days ago`;
+    }
 
     return (
         <div className="flex h-full min-h-0 w-full overflow-hidden bg-white text-slate-800">
@@ -2178,6 +2530,7 @@ export default function ChatPage() {
                         </div>
                     </div>
 
+
                     {/* GROUP MESSAGES */}
                     <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto bg-slate-50 px-5 py-5">
 
@@ -2223,8 +2576,7 @@ export default function ChatPage() {
 
 
                             return (
-                                <div
-                                    key={msg.id}
+                                <div key={msg.id}
                                     className={`group relative flex max-w-[78%] flex-col gap-1.5 ${isMine
                                         ? "self-end items-end"
                                         : "self-start items-start"
@@ -2236,10 +2588,7 @@ export default function ChatPage() {
                                 >
                                     {/* Sender name */}
                                     {!isMine && (
-                                        <span className="
-                px-2 text-[11px] font-semibold
-                tracking-wide text-[#8495B2]
-            ">
+                                        <span className="px-2 text-[11px] font-semibold tracking-wide text-[#8495B2]">
                                             {msg.sender_name ||
                                                 resolveUsernameById(msg.sender_id) ||
                                                 "Unknown"}
@@ -2249,6 +2598,16 @@ export default function ChatPage() {
                                     <ChatBubble
                                         isMine={isMine}
                                         time={formatTime(msg.created_at)}
+                                        starred={starredMessages.has(msg.id)}
+                                        status={
+                                            !isMine
+                                                ? undefined
+                                                : msg.is_read
+                                                    ? "read"
+                                                    : msg.is_delivered
+                                                        ? "delivered"
+                                                        : "sent"
+                                        }
                                     >
                                         {isMedia && fileData ? (
                                             <div className="flex max-w-full flex-col gap-2">
@@ -2257,11 +2616,7 @@ export default function ChatPage() {
                                                     <img
                                                         src={displayUrl || ""}
                                                         alt={fileData.fileName}
-                                                        className="
-                                max-h-80 max-w-[min(360px,65vw)]
-                                cursor-zoom-in rounded-xl
-                                object-contain
-                            "
+                                                        className="max-h-80 max-w-[min(360px,65vw)] cursor-zoom-in rounded-xl object-contain"
                                                         loading="lazy"
                                                         onClick={() =>
                                                             setLightbox({
@@ -2278,12 +2633,7 @@ export default function ChatPage() {
                                                         preload="metadata"
                                                     />
                                                 ) : (
-                                                    <div className="
-                            flex max-w-70 items-center gap-3
-                            rounded-xl border border-[#E5EAF2]
-                            bg-white/70 px-3 py-3
-                            text-sm text-slate-700
-                        ">
+                                                    <div className="flex max-w-70 items-center gap-3 rounded-xl border border-[#E5EAF2] bg-white/70 px-3 py-3 text-sm text-slate-700">
                                                         <FileText
                                                             size={20}
                                                             strokeWidth={2}
@@ -2299,15 +2649,8 @@ export default function ChatPage() {
                                                     <div className="mt-1 flex items-center gap-1">
                                                         <button
                                                             type="button"
-                                                            className="
-                                    inline-flex h-8 w-8 items-center
-                                    justify-center rounded-lg
-                                    border border-[#E3EAF3]
-                                    bg-white/80 text-slate-500
-                                    transition-all duration-200
-                                    hover:bg-white hover:text-[#648FCB]
-                                    hover:shadow-sm
-                                "
+                                                            className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-[#E3EAF3] bg-white/80 text-slate-500
+                                                            transition-all duration-200 hover:bg-white hover:text-[#648FCB] hover:shadow-sm"
                                                             onClick={() =>
                                                                 handleDownload(
                                                                     displayUrl,
@@ -2327,14 +2670,12 @@ export default function ChatPage() {
                                                     const reply = normalizeReply(msg.reply_to);
 
                                                     return (
-                                                        <div className={`
-                                mb-2 rounded-lg border-l-[3px]
-                                px-3 py-2
-                                ${isMine
+                                                        <div className={` mb-2 rounded-lg border-l-[3px] px-3 py-2
+                                                            ${isMine
                                                                 ? "border-[#85A8D8] bg-white/55"
                                                                 : "border-[#A5B4FC] bg-[#F5F6FC]"
                                                             }
-                            `}>
+                                                        `}>
                                                             <p className="mb-1 text-xs font-semibold text-[#7186B2]">
                                                                 {getReplySender(reply)}
                                                             </p>
@@ -2347,30 +2688,37 @@ export default function ChatPage() {
                                                 })()}
 
                                                 <span className="whitespace-pre-wrap break-words">
-                                                    {msg.content}
+                                                    {msg.content.split(/(@[^\s@]+)/g).map((part, index) =>
+                                                        part.startsWith("@") ? (
+                                                            <span
+                                                                key={index}
+                                                                className="rounded-md bg-[#DCEBFF] px-1 py-0.5 font-semibold text-red-700"
+                                                            >
+                                                                {part}
+                                                            </span>
+                                                        ) : (
+                                                            <React.Fragment key={index}>{part}</React.Fragment>
+                                                        )
+                                                    )}
                                                 </span>
                                             </>
                                         )}
                                     </ChatBubble>
 
-                                    {/* Starred indicator */}
-                                    {starredMessages.has(msg.id) && (
-                                        <div
-                                            className="
-                    absolute -top-1.5 right-2 z-10
-                    flex h-5 w-5 items-center justify-center
-                    rounded-full border border-[#FDE7B0]
-                    bg-white shadow-sm
-                "
-                                            title="Starred message"
-                                        >
-                                            <Star
-                                                size={11}
-                                                className="fill-amber-400 text-amber-500"
-                                            />
-                                        </div>
-                                    )}
-
+                                    {/* GROUP MESSAGE REACTIONS */}
+                                    {Array.isArray(messageReactions[msg.id]) &&
+                                        messageReactions[msg.id].length > 0 && (
+                                            <div className="flex flex-wrap items-center gap-1.5 px-2">
+                                                {messageReactions[msg.id].map((emoji, index) => (
+                                                    <div key={`${emoji}-${index}`}
+                                                        className="flex h-7 min-w-8 items-center justify-center rounded-full border border-[#E5EAF3] bg-white px-2.5 text-sm shadow-sm"
+                                                        title="Message reaction"
+                                                    >
+                                                        {emoji}
+                                                    </div>
+                                                ))}
+                                            </div>
+                                        )}
                                 </div>
                             );
 
@@ -2378,6 +2726,59 @@ export default function ChatPage() {
 
                         <div ref={messagesEndRef} />
                     </div>
+                              
+                    {/* GROUP TYPING INDICATOR */}
+                    {activeGroup && (() => {
+                        const typingIds = Object.keys(
+                            typingUsers[`group:${activeGroup.id}`] || {}
+                        );
+
+                        const typingNames = typingIds.map((id) => {
+                            const member = groupMembers.find(
+                                (m) =>
+                                    m.user_id === id ||
+                                    m.device_id === id ||
+                                    m.id === id
+                            );
+
+                            return (
+                                member?.username ||
+                                member?.display_name ||
+                                member?.name ||
+                                resolveUsernameById(id) ||
+                                "Someone"
+                            );
+                        });
+
+                        if (typingNames.length === 0) return null;
+
+                        let typingText;
+
+                        if (typingNames.length === 1) {
+                            typingText = `${typingNames[0]} is typing...`;
+                        } else if (typingNames.length === 2) {
+                            typingText = `${typingNames[0]} and ${typingNames[1]} are typing...`;
+                        } else {
+                            typingText = `${typingNames[0]}, ${typingNames[1]} and ${typingNames.length - 2
+                                } others are typing...`;
+                        }
+
+                        return (
+                            <div className="flex h-8 shrink-0 items-center gap-2 border-t border-slate-100 bg-white px-5">
+                                <div className="flex items-center gap-1">
+                                    <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-indigo-500 [animation-delay:-0.3s]" />
+                                    <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-indigo-500 [animation-delay:-0.15s]" />
+                                    <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-indigo-500" />
+                                </div>
+
+                                <span className="text-xs font-medium text-indigo-600">
+                                    {typingText}
+                                </span>
+                            </div>
+                        );
+                    })()}
+
+
 
                     {/* GROUP UPLOAD PROGRESS */}
                     {Object.keys(uploadProgress).length > 0 && (
@@ -2472,14 +2873,92 @@ export default function ChatPage() {
                             </div>
 
                             {/* INPUT */}
-                            <input
-                                className="h-11 min-w-0 flex-1 rounded-xl border border-slate-200 bg-slate-50 px-4 text-sm text-slate-800 outline-none transition placeholder:text-slate-400 focus:border-indigo-400 focus:bg-white focus:ring-2 focus:ring-indigo-100"
-                                style={{ fontFamily: 'Inter, "Segoe UI Emoji", "Noto Color Emoji", sans-serif' }}
-                                placeholder="Type a message..."
-                                value={inputText}
-                                onChange={e => setInputText(e.target.value)}
-                                onKeyDown={handleKeyDown}
-                            />
+                            <div className="relative min-w-0 flex-1">
+                                <input
+                                    className="h-11 w-full rounded-xl border border-slate-200 bg-slate-50 px-4 text-sm text-slate-800 outline-none transition placeholder:text-slate-400 focus:border-indigo-400 focus:bg-white focus:ring-2 focus:ring-indigo-100"
+                                    style={{ fontFamily: 'Inter, "Segoe UI Emoji", "Noto Color Emoji", sans-serif' }}
+                                    placeholder="Type a message..."
+                                    value={inputText}
+                                    onChange={(e) => {
+                                        const value = e.target.value;
+
+                                        setInputText(value);
+                                        notifyTyping(value);
+
+                                        const match = value.match(/(?:^|\s)@([^\s@]*)$/);
+                                        setMentionQuery(match ? match[1] : null);
+                                    }}
+                                    onKeyDown={handleKeyDown}
+                                />
+
+                                {/* MENTION DROPDOWN */}
+                                {mentionQuery !== null && (
+                                    <div className="absolute bottom-full left-0 z-[100] mb-2 max-h-56 w-full overflow-y-auto rounded-xl border border-slate-200 bg-white p-2 shadow-xl">
+
+                                        <div className="px-3 py-2 text-[11px] font-semibold uppercase tracking-wide text-slate-400">
+                                            Group members
+                                        </div>
+
+                                        <button
+                                            type="button"
+                                            className="w-full rounded-lg px-3 py-2 text-left hover:bg-indigo-50"
+                                            onClick={() => {
+                                                setInputText(prev =>
+                                                    prev.replace(/@[^\s@]*$/, '@everyone ')
+                                                );
+                                                setMentionEveryone(true);
+                                                setMentionQuery(null);
+                                            }}
+                                        >
+                                            <span className="text-sm font-semibold text-indigo-600">
+                                                @everyone
+                                            </span>
+                                            <span className="block text-xs text-slate-400">
+                                                Mention all group members
+                                            </span>
+                                        </button>
+
+                                        {groupMembers
+                                            .filter(member => {
+                                                const name = member.username || member.display_name || member.name || '';
+                                                return name.toLowerCase().includes(
+                                                    mentionQuery.toLowerCase()
+                                                );
+                                            })
+                                            .map(member => {
+                                                const id = member.user_id || member.device_id || member.id;
+                                                const name = member.username || member.display_name || member.name;
+
+                                                return (
+                                                    <button type="button"
+                                                        key={id}
+                                                        className="flex w-full items-center gap-3 rounded-lg px-3 py-2 text-left transition hover:bg-indigo-50"
+                                                        onClick={() => {
+                                                            setInputText(prev =>
+                                                                prev.replace(
+                                                                    /@[^\s@]*$/,
+                                                                    `@${name} `
+                                                                )
+                                                            );
+
+                                                            setSelectedMentions(prev =>
+                                                                prev.includes(id)
+                                                                    ? prev
+                                                                    : [...prev, id]
+                                                            );
+
+                                                            setMentionQuery(null);
+                                                        }}
+                                                    >
+                                                        <UserAvatar name={name} size={30} avatarUrl={member.avatar_path} />
+
+                                                        <span className="text-sm font-medium text-slate-700"> {name} </span>
+                                                    </button>
+                                                );
+                                            })}
+                                    </div>
+                                )}
+                            </div>
 
                             {/* SEND */}
                             <button
@@ -2796,10 +3275,16 @@ export default function ChatPage() {
                                 <div className="truncate text-sm font-semibold text-slate-800"> {displayActivePeerName}</div>
 
                                 <div className="mt-0.5 text-[11px] text-slate-500">
-                                    {isOnline ? (
-                                        <span className="text-emerald-600"> ● Online </span>
+                                    {activePeer?.is_online ? (
+                                        <span className="text-emerald-600">
+                                            ● Online
+                                        </span>
+                                    ) : activePeer?.last_seen ? (
+                                        <span>
+                                            Last seen {formatLastSeen(activePeer.last_seen)}
+                                        </span>
                                     ) : (
-                                        <span>  ● Offline </span>
+                                        <span>● Offline</span>
                                     )}
                                 </div>
                             </div>
@@ -2834,6 +3319,7 @@ export default function ChatPage() {
                             <input ref={fileInputRef} type="file" hidden onChange={handleFileSelect} />
                         </div>
                     </div>
+
 
                     {/* DM MESSAGES */}
                     <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto bg-slate-50 px-5 py-5">
@@ -2908,6 +3394,16 @@ export default function ChatPage() {
                                     <ChatBubble
                                         isMine={isMine}
                                         time={formatTime(msg.created_at)}
+                                        starred={starredMessages.has(msg.id)}
+                                        status={
+                                            !isMine
+                                                ? undefined
+                                                : msg.is_read
+                                                    ? "read"
+                                                    : msg.is_delivered
+                                                        ? "delivered"
+                                                        : "sent"
+                                        }
                                     >
                                         {isMedia && fileData ? (
                                             <div className="flex max-w-full flex-col gap-2">
@@ -2995,17 +3491,6 @@ export default function ChatPage() {
                                         )}
                                     </ChatBubble>
 
-                                    {/* Starred indicator */}
-                                    {starredMessages.has(msg.id) && (
-                                        <div
-                                            className=" absolute -top-1.5 right-2 z-10 flex h-5 w-5 items-center justify-center rounded-full border
-                                            border-[#FDE7B0] bg-white shadow-sm"
-                                            title="Starred message"
-                                        >
-                                            <Star size={11} className="fill-amber-400 text-amber-500" />
-                                        </div>
-                                    )}
-
                                     {/* Message reactions */}
                                     {(messageReactions[msg.id] || []).length > 0 && (
                                         <div
@@ -3031,6 +3516,19 @@ export default function ChatPage() {
 
                         <div ref={messagesEndRef} />
                     </div>
+                    {/* DM TYPING INDICATOR */}
+                    {typingUsers[`dm:${activePeer?.device_id}`] && (
+                        <div className="flex h-8 shrink-0 items-center gap-2 border-t border-slate-100 bg-white px-5">
+                            <div className="flex items-center gap-1">
+                                <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-indigo-500 [animation-delay:-0.3s]" />
+                                <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-indigo-500 [animation-delay:-0.15s]" />
+                                <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-indigo-500" />
+                            </div>
+                            <span className="text-xs font-medium text-indigo-600">
+                                {displayActivePeerName} is typing...
+                            </span>
+                        </div>
+                    )}
 
                     {/* DM UPLOAD PROGRESS */}
                     {Object.keys(uploadProgress).length > 0 && (
@@ -3133,7 +3631,10 @@ export default function ChatPage() {
                                 style={{ fontFamily: 'Inter, "Segoe UI Emoji", "Noto Color Emoji", sans-serif' }}
                                 placeholder="Type a message..."
                                 value={inputText}
-                                onChange={e => setInputText(e.target.value)}
+                                onChange={(e) => {
+                                    setInputText(e.target.value);
+                                    notifyTyping(e.target.value);
+                                }}
                                 onKeyDown={handleKeyDown}
                             />
 
@@ -3871,22 +4372,15 @@ function NewGroupDialog({ allUsers, deviceId: myDeviceId = '', mode, activeGroup
 
 
 
-
-
-
-function ChatBubble({ children, isMine, time, status }) {
+function ChatBubble({ children, isMine, time, status, starred = false }) {
     return (
         <div
-            className={` relative min-w-0 max-w-full rounded-2xl px-4 py-3 text-[13.5px] leading-relaxed shadow-[0_2px_8px_rgba(30,41,59,0.035)] ring-1 ring-inset
+            className={`relative min-w-0 max-w-full rounded-2xl px-4 py-3 text-[13.5px] leading-relaxed shadow-[0_2px_8px_rgba(30,41,59,0.035)] ring-1 ring-inset
                 transition-shadow duration-200 hover:shadow-[0_4px_14px_rgba(30,41,59,0.06)]
                 ${isMine
-                    ? `
-                        rounded-br-md bg-[#DCEBFF] text-[#334155] ring-[#C9DDF8]
-                    `
-                    : `
-                        rounded-bl-md bg-white text-[#334155] ring-[#E9EDF3]
-                    `
-                }
+                    ? "rounded-br-md bg-sky-100 text-[#334155] ring-[#BAE0FD]"
+                    : "rounded-bl-md bg-white text-[#334155] ring-[#E9EDF3]"
+                }                     
             `}
         >
             {/* Message content */}
@@ -3894,9 +4388,23 @@ function ChatBubble({ children, isMine, time, status }) {
                 {children}
             </div>
 
-            {/* Timestamp */}
+            {/* Timestamp and message metadata */}
             {time && (
                 <div className="mt-1.5 flex items-center justify-end gap-1.5">
+                    {starred && (
+                        <svg
+                            width="15"
+                            height="15"
+                            viewBox="0 0 24 24"
+                            fill="currentColor"
+                            className="shrink-0 text-amber-500"
+                            aria-label="Starred message"
+                            title="Starred message"
+                        >
+                            <path d="M12 2.5l2.95 5.98 6.6.96-4.78 4.66 1.13 6.58L12 17.57l-5.9 3.11 1.13-6.58-4.78-4.66 6.6-.96L12 2.5z" />
+                        </svg>
+                    )}
+
                     <span className="text-[10px] font-medium tracking-wide text-[#94A3B8]">
                         {time}
                     </span>
@@ -3927,20 +4435,22 @@ function ChatBubble({ children, isMine, time, status }) {
                         </span>
                     )}
 
+                    {isMine && status === "sent" && (
+                        <span className="text-[11px] text-[#94A3B8]">✓</span>
+                    )}
+
                     {isMine && status === "delivered" && (
                         <span className="text-[11px] text-[#94A3B8]">✓✓</span>
                     )}
 
-                    {isMine && status === "sent" && (
-                        <span className="text-[11px] text-[#94A3B8]">✓</span>
+                    {isMine && status === "read" && (
+                        <span className="text-[11px] text-[#34B7F1]">✓✓</span>
                     )}
                 </div>
             )}
         </div>
     );
 }
-
-
 
 
 

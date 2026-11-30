@@ -103,6 +103,10 @@ pub struct GroupMessage {
     pub message_type: String,
     pub created_at: String,
     pub reply_to: Option<String>,
+    #[serde(default)]
+    pub mentions: Vec<String>,
+    #[serde(default)]
+    pub mention_everyone: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -116,6 +120,114 @@ pub struct LastMessageInfo {
 // ============ DATABASE IMPLEMENTATION ============
 
 impl Database {
+
+    pub fn save_draft(
+        &self,
+        conversation_type: &str,
+        conversation_id: &str,
+        content: &str,
+    ) -> SqliteResult<()> {
+        self.conn.lock().unwrap().execute(
+            "INSERT INTO chat_drafts
+            (conversation_type, conversation_id, content, updated_at)
+            VALUES (?1, ?2, ?3, ?4)
+            ON CONFLICT(conversation_type, conversation_id)
+            DO UPDATE SET content=excluded.content,
+                        updated_at=excluded.updated_at",
+            params![conversation_type, conversation_id, content, now()],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_group_message_read(
+        &self,
+        message_id: &str,
+        group_id: &str,
+        user_id: &str,
+    ) -> SqliteResult<()> {
+        self.conn.lock().unwrap().execute(
+            "INSERT OR IGNORE INTO group_message_reads
+            (message_id, group_id, user_id, read_at)
+            VALUES (?1, ?2, ?3, ?4)",
+            params![message_id, group_id, user_id, now()],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_group_message_readers(
+        &self,
+        message_id: &str,
+    ) -> SqliteResult<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT user_id FROM group_message_reads
+            WHERE message_id=?1",
+        )?;
+
+        let result = stmt
+            .query_map(params![message_id], |row| row.get(0))?
+            .collect();
+
+        result
+    }
+
+
+    pub fn set_user_presence(
+        &self,
+        id: &str,
+        online: bool,
+        last_seen: &str,
+    ) -> SqliteResult<()> {
+        let conn = self.conn.lock().unwrap();
+
+        if online {
+            conn.execute(
+                "UPDATE users SET is_online=1 WHERE id=?1",
+                params![id],
+            )?;
+        } else {
+            conn.execute(
+                "UPDATE users SET is_online=0, last_seen=?1 WHERE id=?2",
+                params![last_seen, id],
+            )?;
+        }
+
+        Ok(())
+    }
+
+
+    pub fn get_draft(
+        &self,
+        conversation_type: &str,
+        conversation_id: &str, 
+    ) -> SqliteResult<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+
+        match conn.query_row(
+            "SELECT content FROM chat_drafts
+            WHERE conversation_type=?1 AND conversation_id=?2",
+            params![conversation_type, conversation_id],
+            |row| row.get(0),
+        ) {
+            Ok(content) => Ok(Some(content)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn delete_draft(
+        &self,
+        conversation_type: &str,
+        conversation_id: &str,
+    ) -> SqliteResult<()> {
+        self.conn.lock().unwrap().execute(
+            "DELETE FROM chat_drafts
+            WHERE conversation_type=?1 AND conversation_id=?2",
+            params![conversation_type, conversation_id],
+        )?;
+        Ok(())
+    }
+
     pub fn get_db_path() -> PathBuf {
         let instance = std::env::var("PINGO_INSTANCE").unwrap_or_default();
         let app_name = if instance.is_empty() {
@@ -234,6 +346,28 @@ impl Database {
         )?;
 
         conn.execute(
+            "CREATE TABLE IF NOT EXISTS group_message_reads (
+                message_id TEXT NOT NULL,
+                group_id TEXT NOT NULL,
+                user_id TEXT NOT NULL,
+                read_at TEXT NOT NULL,
+                PRIMARY KEY (message_id, user_id)
+            )",
+            [],
+        )?;
+
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS chat_drafts (
+                conversation_type TEXT NOT NULL,
+                conversation_id TEXT NOT NULL,
+                content TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (conversation_type, conversation_id)
+            )",
+            [],
+        )?;
+
+        conn.execute(
             "CREATE TABLE IF NOT EXISTS group_messages (
                 id TEXT PRIMARY KEY, group_id TEXT NOT NULL, sender_id TEXT NOT NULL,
                 sender_name TEXT NOT NULL DEFAULT '', content TEXT NOT NULL,
@@ -327,14 +461,29 @@ impl Database {
     }
 
     #[allow(dead_code)]
-    pub fn update_user_online_status(&self, id: &str, is_online: bool) -> SqliteResult<()> {
+    
+    pub fn update_user_online_status(
+        &self,
+        id: &str,
+        is_online: bool,
+    ) -> SqliteResult<()> {
         let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "UPDATE users SET is_online=?1,last_seen=?2 WHERE id=?3",
-            params![is_online as i32, now(), id],
-        )?;
+
+        if is_online {
+            conn.execute(
+                "UPDATE users SET is_online = 1 WHERE id = ?1",
+                params![id],
+            )?;
+        } else {
+            conn.execute(
+                "UPDATE users SET is_online = 0, last_seen = ?1 WHERE id = ?2",
+                params![now(), id],
+            )?;
+        }
+
         Ok(())
     }
+
 
     #[allow(dead_code)]
     pub fn delete_user(&self, id: &str) -> SqliteResult<()> {
@@ -483,6 +632,23 @@ impl Database {
         )?;
         Ok(())
     }
+
+
+    pub fn edit_group_message(&self, id: &str, content: &str) -> SqliteResult<()> {
+        let conn = self.conn.lock().unwrap();
+
+        let changed = conn.execute(
+            "UPDATE group_messages SET content = ?1 WHERE id = ?2",
+            params![content, id],
+        )?;
+
+        if changed == 0 {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
+
+        Ok(())
+    }
+
 
     pub fn delete_all_messages_with_peer(&self, local_id: &str, peer_id: &str) -> SqliteResult<()> {
         self.conn.lock().unwrap().execute(
@@ -880,61 +1046,61 @@ impl Database {
     }
 
 
-    pub fn add_message_reaction(
-        &self,
-        message_id: String,
-        conversation_type: String,
-        conversation_id: String,
-        user_id: String,
-        emoji: String,
-    ) -> SqliteResult<()> {
-        let conn = self.conn.lock().unwrap();
+    // pub fn add_message_reaction(
+    //     &self,
+    //     message_id: String,
+    //     conversation_type: String,
+    //     conversation_id: String,
+    //     user_id: String,
+    //     emoji: String,
+    // ) -> SqliteResult<()> {
+    //     let conn = self.conn.lock().unwrap();
 
-        conn.execute(
-            "INSERT OR IGNORE INTO message_reactions
-            (message_id, conversation_type, conversation_id, user_id, emoji, created_at)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                message_id,
-                conversation_type,
-                conversation_id,
-                user_id,
-                emoji,
-                now()
-            ],
-        )?;
+    //     conn.execute(
+    //         "INSERT OR IGNORE INTO message_reactions
+    //         (message_id, conversation_type, conversation_id, user_id, emoji, created_at)
+    //         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+    //         params![
+    //             message_id,
+    //             conversation_type,
+    //             conversation_id,
+    //             user_id,
+    //             emoji,
+    //             now()
+    //         ],
+    //     )?;
 
-        Ok(())
-    }
+    //     Ok(())
+    // }
 
-    pub fn remove_message_reaction(
-        &self,
-        message_id: String,
-        conversation_type: String,
-        conversation_id: String,
-        user_id: String,
-        emoji: String,
-    ) -> SqliteResult<()> {
-        let conn = self.conn.lock().unwrap();
+    // pub fn remove_message_reaction(
+    //     &self,
+    //     message_id: String,
+    //     conversation_type: String,
+    //     conversation_id: String,
+    //     user_id: String,
+    //     emoji: String,
+    // ) -> SqliteResult<()> {
+    //     let conn = self.conn.lock().unwrap();
 
-        conn.execute(
-            "DELETE FROM message_reactions
-            WHERE message_id = ?1
-            AND conversation_type = ?2
-            AND conversation_id = ?3
-            AND user_id = ?4
-            AND emoji = ?5",
-            params![
-                message_id,
-                conversation_type,
-                conversation_id,
-                user_id,
-                emoji
-            ],
-        )?;
+    //     conn.execute(
+    //         "DELETE FROM message_reactions
+    //         WHERE message_id = ?1
+    //         AND conversation_type = ?2
+    //         AND conversation_id = ?3
+    //         AND user_id = ?4
+    //         AND emoji = ?5",
+    //         params![
+    //             message_id,
+    //             conversation_type,
+    //             conversation_id,
+    //             user_id,
+    //             emoji
+    //         ],
+    //     )?;
 
-        Ok(())
-    }
+    //     Ok(())
+    // }
 
 
     pub fn get_message_reactions(
@@ -994,6 +1160,8 @@ impl Database {
                     message_type: r.get(5)?,
                     created_at: r.get(6)?,
                     reply_to: r.get(7)?,
+                    mentions: Vec::new(),
+                    mention_everyone: false,
                 })
             })?
             .collect();
@@ -1032,6 +1200,8 @@ impl Database {
                     message_type: r.get(5)?,
                     created_at: r.get(6)?,
                     reply_to: r.get(7)?,
+                    mentions: Vec::new(),
+                    mention_everyone: false,
                 })
             })?
             .collect();
@@ -1063,13 +1233,21 @@ impl Database {
     ) -> SqliteResult<()> {
         let conn = self.conn.lock().unwrap();
         let now_str = Utc::now().to_rfc3339();
+
         conn.execute(
-            "INSERT INTO users (id,username,device_id,public_key,avatar_path,bio,designation,last_seen,is_online,created_at)
-             VALUES (?1,?2,?1,?3,NULL,'','',?4,1,?4)
-             ON CONFLICT(id) DO UPDATE SET username=excluded.username,
-                public_key=COALESCE(excluded.public_key,users.public_key),
-                last_seen=excluded.last_seen, is_online=1",
-            params![device_id, username, public_key, now_str])?;
+            "INSERT INTO users (
+                id, username, device_id, public_key,
+                avatar_path, bio, designation, last_seen,
+                is_online, created_at
+            )
+            VALUES (?1, ?2, ?1, ?3, NULL, '', '', NULL, 1, ?4)
+            ON CONFLICT(id) DO UPDATE SET
+                username = excluded.username,
+                public_key = COALESCE(excluded.public_key, users.public_key),
+                is_online = 1",
+            params![device_id, username, public_key, now_str],
+        )?;
+
         Ok(())
     }
 

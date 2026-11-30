@@ -119,6 +119,48 @@ pub enum SignalingMessage {
         action: String,
     },
 
+    // Typing indicator — ephemeral, never stored in SQLite.
+    Typing {
+        from: String,
+        to: String,
+        conversation_type: String, // "dm" | "group"
+        conversation_id: String,
+        is_typing: bool,
+    },
+
+    // DM read receipt.
+    ReadReceipt {
+        from: String,
+        to: String,
+        message_id: String,
+    },
+
+    // Group read receipt.
+    GroupReadReceipt {
+        from: String,
+        to: String,
+        group_id: String,
+        message_id: String,
+    },
+
+    // Presence heartbeat / status.
+    Presence {
+        from: String,
+        username: String,
+        online: bool,
+        last_seen: String,
+    },
+
+// Group message metadata.
+
+    GroupMessageEdited {
+        from: String,
+        to: String,
+        group_id: String,
+        message_id: String,
+        content: String,
+    },
+
     /// Edited direct message relay
     MessageEdited {
         from: String,
@@ -399,7 +441,10 @@ impl SignalingServer {
                                     SignalingMessage::ConnectionAccepted { from, .. } => {
                                         Some(from.clone())
                                     }
-
+                                    SignalingMessage::Typing { from, .. } => Some(from.clone()),
+                                    SignalingMessage::ReadReceipt { from, .. } => Some(from.clone()),
+                                    SignalingMessage::GroupReadReceipt { from, .. } => Some(from.clone()),
+                                    SignalingMessage::Presence { from, .. } => Some(from.clone()),
                                     SignalingMessage::ConnectionRejected { from, .. } => {
                                         Some(from.clone())
                                     }

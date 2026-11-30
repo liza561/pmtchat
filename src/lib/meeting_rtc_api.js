@@ -104,13 +104,20 @@ export async function sendMeetingEnded(peerId, from, meetingId) {
   });
 }
 
-export async function sendMeetingScreenShare(peerId, from, meetingId, sharing) {
+export async function sendMeetingScreenShare(
+  peerId,
+  from,
+  meetingId,
+  sharing,
+  streamId = null
+) {
   return api.sendSignalingMessage(peerId, {
     type: MSG.SCREEN_SHARE,
     from,
     to: peerId,
     meeting_id: meetingId,
     sharing,
+    stream_id: streamId,
   });
 }
 

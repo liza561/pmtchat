@@ -36,7 +36,12 @@ export default class MeetingRTCManager {
 
     // Local streams
     this.localAudioStream = null;
+    this.localCameraStream = null;
     this.localScreenStream = null;
+
+    // Remote video tracking
+    this.remoteVideoStreams = new Map();
+    this.remoteScreenStreamIds = new Map();
 
     // ── Event callbacks (set by the component) ───────────────
     this.onRemoteScreen = null;         // (peerId, stream | null) => void
@@ -45,7 +50,7 @@ export default class MeetingRTCManager {
     this.onPeerConnected = null;        // (peerId) => void
     this.onPeerDisconnected = null;     // (peerId) => void
     this.onPeerFailed = null;           // (peerId) => void
-
+    this.onRemoteCamera = null;
     this._destroyed = false;
   }
 
@@ -107,8 +112,7 @@ export default class MeetingRTCManager {
 
     // Incoming tracks (audio + video/screen)
     pc.ontrack = (e) => {
-      const stream = e.streams[0];
-      if (!stream) return;
+      const stream = e.streams[0] || new MediaStream([e.track]);
       const track = e.track;
       this._log(`Received ${track.kind} track from ${peerId.slice(0, 8)}`);
 
@@ -117,13 +121,39 @@ export default class MeetingRTCManager {
         this._playRemoteAudio(peerId, stream);
         this.onRemoteAudio?.(peerId, stream);
       } else if (track.kind === 'video') {
-        this.onRemoteScreen?.(peerId, stream);
+        const videoStream = stream || new MediaStream([track]);
+
+        this.remoteVideoStreams.set(
+          peerId,
+          videoStream
+        );
+
+        const screenId = this.remoteScreenStreamIds.get(peerId);
+
+        if (screenId && videoStream.id === screenId) {
+          this.onRemoteScreen?.(peerId, videoStream);
+        } else {
+          this.onRemoteCamera?.(peerId, videoStream);
+        }
       }
 
       track.onended = () => {
         this._log(`Track ${track.kind} ended from ${peerId.slice(0, 8)}`);
+
         if (track.kind === 'video') {
-          this.onRemoteScreen?.(peerId, null);
+          const current = this.remoteVideoStreams.get(peerId);
+
+          if (current && !current.getVideoTracks().some(
+            videoTrack => videoTrack.readyState === 'live'
+          )) {
+            this.remoteVideoStreams.delete(peerId);
+
+            if (current.id === this.remoteScreenStreamIds.get(peerId)) {
+              this.onRemoteScreen?.(peerId, null);
+            } else {
+              this.onRemoteCamera?.(peerId, null);
+            }
+          }
         }
       };
     };
@@ -139,6 +169,16 @@ export default class MeetingRTCManager {
     if (this.localAudioStream) {
       this.localAudioStream.getTracks().forEach(t => {
         try { pc.addTrack(t, this.localAudioStream); } catch { }
+      });
+    }
+    // Attach local camera
+    if (this.localCameraStream) {
+      this.localCameraStream.getVideoTracks().forEach(track => {
+        try {
+          pc.addTrack(track, this.localCameraStream);
+        } catch (err) {
+          this._log(`Camera track attach failed: ${err}`, 'error');
+        }
       });
     }
     // Attach local screen
@@ -306,6 +346,191 @@ export default class MeetingRTCManager {
   }
 
   // ═══════════════════════════════════════════════════════════
+  // Camera
+  // ═══════════════════════════════════════════════════════════
+
+  async getCameraDevices() {
+    try {
+      // Request permission first so Windows/browser reveals camera labels
+      const tempStream = await navigator.mediaDevices.getUserMedia({
+        audio: false,
+        video: true,
+      });
+
+      tempStream.getTracks().forEach(track => track.stop());
+
+      const devices = await navigator.mediaDevices.enumerateDevices();
+
+      const cameras = devices
+        .filter(device => device.kind === 'videoinput')
+        .map(device => ({
+          deviceId: device.deviceId,
+          label: device.label || 'Camera',
+        }));
+
+      this._log(`Detected ${cameras.length} camera(s)`);
+
+      cameras.forEach(camera => {
+        this._log(`Camera: ${camera.label}`);
+      });
+
+      return cameras;
+    } catch (err) {
+      this._log(`Camera detection failed: ${err}`, 'error');
+      return [];
+    }
+  }
+
+  async startCamera(deviceId = null) {
+    if (this.localCameraStream) {
+      return this.localCameraStream;
+    }
+
+    try {
+      const videoConstraints = {
+        width: { ideal: 1280 },
+        height: { ideal: 720 },
+        frameRate: { ideal: 30, max: 30 },
+      };
+
+      // Explicitly select DroidCam or another selected camera
+      if (deviceId) {
+        videoConstraints.deviceId = {
+          exact: deviceId,
+        };
+      }
+
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: false,
+        video: videoConstraints,
+      });
+
+      this.localCameraStream = stream;
+
+      const track = stream.getVideoTracks()[0];
+
+      if (!track) {
+        throw new Error('No video track received');
+      }
+
+      track.enabled = true;
+
+      this._log(
+        `Camera started: ${track.label}`
+      );
+
+      for (const [peerId, pc] of this.peerConnections) {
+        try {
+          const existingSender = pc.getSenders().find(
+            sender => sender.track?.kind === 'video'
+          );
+
+          if (existingSender) {
+            await existingSender.replaceTrack(track);
+          } else {
+            pc.addTrack(track, stream);
+          }
+
+          const offer = await pc.createOffer();
+          await pc.setLocalDescription(offer);
+
+          await sendMeetingOffer(
+            peerId,
+            this.deviceId,
+            this.meetingId,
+            offer.sdp
+          );
+        } catch (err) {
+          this._log(
+            `Camera negotiation failed [${peerId.slice(0, 8)}]: ${err}`,
+            'error'
+          );
+        }
+      }
+
+      return stream;
+
+    } catch (err) {
+      this._log(`Camera access failed: ${err}`, 'error');
+      return null;
+    }
+  }
+
+  toggleCamera(enabled) {
+    if (!this.localCameraStream) return;
+
+    this.localCameraStream.getVideoTracks().forEach(track => {
+      track.enabled = enabled;
+    });
+
+    this._log(`Camera ${enabled ? 'enabled' : 'disabled'}`);
+  }
+
+  setRemoteScreenSharing(peerId, sharing, streamId = null) {
+    if (sharing) {
+      if (streamId) {
+        this.remoteScreenStreamIds.set(peerId, streamId);
+      }
+
+      const stream = this.remoteVideoStreams.get(peerId);
+
+      if (stream && (!streamId || stream.id === streamId)) {
+        this.onRemoteScreen?.(peerId, stream);
+      }
+
+      return;
+    }
+
+    this.remoteScreenStreamIds.delete(peerId);
+    this.onRemoteScreen?.(peerId, null);
+
+    const remainingStream = this.remoteVideoStreams.get(peerId);
+
+    if (remainingStream) {
+      this.onRemoteCamera?.(peerId, remainingStream);
+    }
+  }
+
+  async stopCamera() {
+    if (!this.localCameraStream) return;
+
+    const cameraTracks = this.localCameraStream.getVideoTracks();
+
+    for (const [, pc] of this.peerConnections) {
+      pc.getSenders().forEach(sender => {
+        if (sender.track && cameraTracks.includes(sender.track)) {
+          try {
+            pc.removeTrack(sender);
+          } catch (err) {
+            this._log(`Camera track removal failed: ${err}`, 'warn');
+          }
+        }
+      });
+    }
+
+    cameraTracks.forEach(track => track.stop());
+    this.localCameraStream = null;
+
+    for (const [peerId, pc] of this.peerConnections) {
+      try {
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+
+        await sendMeetingOffer(
+          peerId,
+          this.deviceId,
+          this.meetingId,
+          offer.sdp
+        );
+      } catch (err) {
+        this._log(`Camera stop negotiation failed: ${err}`, 'error');
+      }
+    }
+
+    this._log('Camera stopped');
+  }
+
+  // ═══════════════════════════════════════════════════════════
   //  Screen Sharing
   // ═══════════════════════════════════════════════════════════
 
@@ -346,7 +571,13 @@ export default class MeetingRTCManager {
       // Notify peers
       for (const pid of targets) {
         try {
-          await sendMeetingScreenShare(pid, this.deviceId, this.meetingId, true);
+          await sendMeetingScreenShare(
+            pid,
+            this.deviceId,
+            this.meetingId,
+            true,
+            stream.id
+          );
         } catch { }
       }
 
@@ -358,25 +589,59 @@ export default class MeetingRTCManager {
   }
 
   stopScreenShare(targetPeerIds) {
-    if (this.localScreenStream) {
-      this.localScreenStream.getTracks().forEach(t => t.stop());
-      this.localScreenStream = null;
-    }
+    const screenTracks = this.localScreenStream
+      ? this.localScreenStream.getTracks()
+      : [];
 
-    // Remove video senders from all peer connections
+    const screenStreamId = this.localScreenStream?.id || null;
+
+    // Remove only screen-share tracks.
+    // Do not remove camera tracks.
     for (const [, pc] of this.peerConnections) {
-      const senders = pc.getSenders();
-      senders.forEach(s => {
-        if (s.track?.kind === 'video') {
-          try { pc.removeTrack(s); } catch { }
+      pc.getSenders().forEach(sender => {
+        if (sender.track && screenTracks.includes(sender.track)) {
+          try {
+            pc.removeTrack(sender);
+          } catch (err) {
+            this._log(`Screen track removal failed: ${err}`, 'warn');
+          }
         }
       });
     }
 
-    // Notify peers
-    const targets = targetPeerIds || Array.from(this.peerConnections.keys());
+    screenTracks.forEach(track => track.stop());
+    this.localScreenStream = null;
+
+    const targets = targetPeerIds ||
+      Array.from(this.peerConnections.keys());
+
     for (const pid of targets) {
-      sendMeetingScreenShare(pid, this.deviceId, this.meetingId, false).catch(() => { });
+      sendMeetingScreenShare(
+        pid,
+        this.deviceId,
+        this.meetingId,
+        false,
+        screenStreamId
+      ).catch(() => { });
+    }
+
+    // Renegotiate after removing screen tracks.
+    for (const [peerId, pc] of this.peerConnections) {
+      (async () => {
+        try {
+          const offer = await pc.createOffer();
+          await pc.setLocalDescription(offer);
+
+          await sendMeetingOffer(
+            peerId,
+            this.deviceId,
+            this.meetingId,
+            offer.sdp
+          );
+        } catch (err) {
+          this._log(`Screen stop negotiation failed: ${err}`, 'error');
+        }
+      })();
     }
 
     this._log('Screen sharing stopped');
@@ -410,6 +675,10 @@ export default class MeetingRTCManager {
     this.dataChannels.delete(peerId);
     this.audioStreams.delete(peerId);
     this.pendingCandidates.delete(peerId);
+    this.remoteVideoStreams.delete(peerId);
+    this.remoteScreenStreamIds.delete(peerId);
+    this.onRemoteCamera?.(peerId, null);
+    this.onRemoteScreen?.(peerId, null);
     const audio = this.audioElements.get(peerId);
     if (audio) { audio.srcObject = null; this.audioElements.delete(peerId); }
     this._clearReconnectTimer(peerId);
@@ -419,6 +688,10 @@ export default class MeetingRTCManager {
     this._destroyed = true;
     this._log('Destroying MeetingRTCManager');
     this.releaseAudio();
+    if (this.localCameraStream) {
+      this.localCameraStream.getTracks().forEach(track => track.stop());
+      this.localCameraStream = null;
+    }
     if (this.localScreenStream) {
       this.localScreenStream.getTracks().forEach(t => t.stop());
       this.localScreenStream = null;

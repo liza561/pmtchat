@@ -110,12 +110,14 @@ export const getMessagesPaginated = (peerId, before = null, limit = 50) =>
 export const getNewMessagesSince = (peerId, since) => invoke('get_new_messages_since', { peerId, since });
 export const markMessageRead = (messageId) => invoke('mark_message_read', { messageId });
 export const markMessagesReadFromPeer = (peerId) => invoke('mark_messages_read_from_peer', { peerId });
+export const sendReadReceipt= (peerId) => invoke("send_read_receipt", { peerId });
+export const onReadReceipt= (callback) => listen("read-receipt", (event) => callback(event.payload));
 export const getUnreadCount = () => invoke('get_unread_count');
 export const getUnreadCountFromPeer = (peerId) => invoke('get_unread_count_from_peer', { peerId });
 export const getLastMessages = () => invoke('get_last_messages');
 export const getSharedMedia = (peerId, mediaType = null) => invoke('get_shared_media', { peerId, mediaType });
-export const getGroupSharedMedia = (groupId, limit = 500) =>
-    invoke('get_group_shared_media', { groupId, limit });
+export const getGroupSharedMedia = (groupId, limit = 500) => invoke('get_group_shared_media', { groupId, limit });
+export const getUserPresence= (userId) => invoke("get_user_presence", { userId });
 export const getUsersWithMessages = () => invoke('get_users_with_messages');
 export const deleteMessage = (messageId) => invoke('delete_message', { messageId });
 export const editMessage = (messageId, content) => invoke("edit_message", { messageId, content, });
@@ -211,8 +213,23 @@ export const createGroup = (name, memberIds, memberNames) =>
     invoke('create_group', { input: { name, member_ids: memberIds, member_names: memberNames } });
 export const getGroups = () => invoke('get_groups');
 export const getGroupMembers = (groupId) => invoke('get_group_members', { groupId });
-export const sendGroupMessage = (groupId, content, messageType = 'text', replyTo = null) =>
-    invoke('send_group_message', { input: { group_id: groupId, content, message_type: messageType, reply_to: replyTo ? JSON.stringify(replyTo) : null } });
+export const sendGroupMessage = (
+    groupId,
+    content,
+    messageType = "text",
+    replyTo = null,
+    mentions = [],
+    mentionEveryone = false
+) => invoke("send_group_message", {
+    input: {
+        group_id: groupId,
+        content,
+        message_type: messageType,
+        reply_to: replyTo ? JSON.stringify(replyTo) : null,
+        mentions,
+        mention_everyone: mentionEveryone,
+    },
+});
 export const onGroupMessageReceived = (callback) =>
     listen('group-message-received', callback);
 export const getGroupMessages = (groupId, limit = 100) => invoke('get_group_messages', { groupId, limit });
@@ -221,7 +238,58 @@ export const addGroupMember = (groupId, userId, username) => invoke('add_group_m
 export const removeGroupMember = (groupId, userId) => invoke('remove_group_member', { groupId, userId });
 export const leaveGroup = (groupId) => invoke('leave_group', { groupId });
 export const getAllUsersForGroup = () => invoke('get_all_users_for_group');
+// ============ TYPING ============
+export const sendTyping = (
+    peerId,
+    conversationType,
+    conversationId,
+    isTyping
+) => invoke("send_typing", {
+    peerId,
+    conversationType,
+    conversationId,
+    isTyping,
+});
 
+// ============ DRAFTS ============
+export const saveChatDraft = (
+    conversationType,
+    conversationId,
+    content
+) => invoke("save_chat_draft", {
+    conversationType,
+    conversationId,
+    content,
+});
+
+export const getChatDraft = (
+    conversationType,
+    conversationId
+) => invoke("get_chat_draft", {
+    conversationType,
+    conversationId,
+});
+
+export const deleteChatDraft = (
+    conversationType,
+    conversationId
+) => invoke("delete_chat_draft", {
+    conversationType,
+    conversationId,
+});
+
+// ============ NEW EVENTS ============
+export const onTypingUpdated = (callback) =>
+    listen("typing-updated", callback);
+
+export const onMessageReadUpdated = (handler) =>
+    listen("message-read-updated", handler);
+
+export const onGroupMessageReadUpdated = (handler) =>
+    listen("group-message-read-updated", handler);
+
+export const onPresenceUpdated = (handler) =>
+    listen("presence-updated", handler);
 // ============ AVATAR MANAGEMENT ============
 export const downloadAndCacheAvatar = (deviceId, remoteUrl, hintName = null) =>
     // Tauri requires args to match Rust function parameter names (camelCase). Provide both

@@ -83,7 +83,11 @@ pub fn run() {
             commands::get_new_messages_since,
             commands::mark_messages_read_from_peer,
             commands::get_last_messages,
+            commands::send_typing,
 
+            commands::save_chat_draft,
+            commands::get_chat_draft,
+            commands::delete_chat_draft,
             commands::toggle_message_reaction,
             commands::get_message_reactions,
             // Discovery commands

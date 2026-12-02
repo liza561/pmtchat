@@ -94,7 +94,7 @@ export default function UserAvatar({
         <div className={className} style={avatarStyle}>
             {avatarUrl && !imageFailed && imageLoaded ? (
                 <img
-                    src={avatarUrl}
+                    src={avatarUrl || 'undefined'}
                     alt={name || 'Avatar'}
                     draggable={false}
                     style={{

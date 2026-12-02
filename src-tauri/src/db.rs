@@ -139,37 +139,6 @@ impl Database {
         Ok(())
     }
 
-    pub fn mark_group_message_read(
-        &self,
-        message_id: &str,
-        group_id: &str,
-        user_id: &str,
-    ) -> SqliteResult<()> {
-        self.conn.lock().unwrap().execute(
-            "INSERT OR IGNORE INTO group_message_reads
-            (message_id, group_id, user_id, read_at)
-            VALUES (?1, ?2, ?3, ?4)",
-            params![message_id, group_id, user_id, now()],
-        )?;
-        Ok(())
-    }
-
-    pub fn get_group_message_readers(
-        &self,
-        message_id: &str,
-    ) -> SqliteResult<Vec<String>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT user_id FROM group_message_reads
-            WHERE message_id=?1",
-        )?;
-
-        let result = stmt
-            .query_map(params![message_id], |row| row.get(0))?
-            .collect();
-
-        result
-    }
 
 
     pub fn set_user_presence(
@@ -194,6 +163,8 @@ impl Database {
 
         Ok(())
     }
+
+    
 
 
     pub fn get_draft(
@@ -1225,6 +1196,7 @@ impl Database {
 
     // ============ PEER CACHE ============
 
+    
     pub fn upsert_peer_as_user(
         &self,
         device_id: &str,
@@ -1234,6 +1206,31 @@ impl Database {
         let conn = self.conn.lock().unwrap();
         let now_str = Utc::now().to_rfc3339();
 
+        let username = username.trim();
+
+        // Reject UUIDs, device IDs and empty/placeholder usernames.
+        let is_uuid = username.len() == 36
+            && username.chars().enumerate().all(|(i, c)| {
+                if [8, 13, 18, 23].contains(&i) {
+                    c == '-'
+                } else {
+                    c.is_ascii_hexdigit()
+                }
+            });
+
+        let valid_username =
+            !username.is_empty()
+            && username != device_id
+            && !is_uuid
+            && !username.eq_ignore_ascii_case("Peer")
+            && !username.eq_ignore_ascii_case("Unknown");
+
+        let username_to_save = if valid_username {
+            username
+        } else {
+            "Peer"
+        };
+
         conn.execute(
             "INSERT INTO users (
                 id, username, device_id, public_key,
@@ -1242,14 +1239,24 @@ impl Database {
             )
             VALUES (?1, ?2, ?1, ?3, NULL, '', '', NULL, 1, ?4)
             ON CONFLICT(id) DO UPDATE SET
-                username = excluded.username,
+                username = CASE
+                    WHEN ?5 = 1 THEN excluded.username
+                    ELSE users.username
+                END,
                 public_key = COALESCE(excluded.public_key, users.public_key),
                 is_online = 1",
-            params![device_id, username, public_key, now_str],
+            params![
+                device_id,
+                username_to_save,
+                public_key,
+                now_str,
+                valid_username
+            ],
         )?;
 
         Ok(())
     }
+
 
     pub fn set_user_avatar(&self, device_id: &str, avatar_url: &str) -> SqliteResult<()> {
         let conn = self.conn.lock().unwrap();

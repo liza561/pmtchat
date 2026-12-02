@@ -14,59 +14,11 @@ import {
 import EmojiPicker from "emoji-picker-react";
 import { Smile } from "lucide-react";
 import { listen } from "@tauri-apps/api/event";
+import ChatBubble from '../components/chat/ChatBubble';
+import NewGroupDialog from '../components/chat/NewGroupDialog';
+import { resolveFileUrl, normalizeReply, getReplySender, formatTime, getLocalIp } from '../components/chat/chatHelpers';
+import { formatLastSeen } from "../utils/formatLastSeen";
 
-function resolveFileUrl(content, senderIp, localPort) {
-    try {
-        const info = JSON.parse(content);
-        if (info.fileId) {
-            return {
-                fileId: info.fileId,
-                fileName: info.fileName || 'file',
-                type: info.type || 'file',
-                senderIp: senderIp,
-                port: info.port || localPort,
-                preferLocal: true,
-            };
-        }
-    } catch { /* not JSON, treat as plain */ }
-    if (content?.startsWith('data:')) {
-        return { fileId: null, url: content, fileName: 'file', type: 'image' };
-    }
-    if (content?.startsWith('http')) {
-        return { fileId: null, url: content, fileName: 'file', type: 'image' };
-    }
-    return null;
-}
-
-function normalizeReply(reply) {
-    if (!reply) return null;
-
-    if (typeof reply === 'string') {
-        try {
-            return JSON.parse(reply);
-        } catch {
-            return null;
-        }
-    }
-
-    return reply;
-}
-
-function getReplySender(reply) {
-    return (
-        reply?.sender_name ||
-        reply?.senderName ||
-        reply?.username ||
-        reply?.from_name ||
-        reply?.name ||
-        reply?.sender?.name ||
-        reply?.sender?.username ||
-        reply?.user?.name ||
-        reply?.user?.username ||
-        reply?.author?.name ||
-        'Unknown User'
-    );
-}
 
 export default function ChatPage() {
     const { localUser, deviceId, peers, allUsers, unreadCounts, lastMessages, clearUnread, refreshLastMessages, fileServerPort, flushPendingMessages, setActiveChatPeerId, } = useAppContext();
@@ -99,7 +51,7 @@ export default function ChatPage() {
     const [selectedMentions, setSelectedMentions] = useState([]);
     const [mentionEveryone, setMentionEveryone] = useState(false);
     const [inputText, setInputText] = useState('');
-    const [peerPresence, setPeerPresence] = useState(null);
+    const [peerPresence, setPeerPresence] = useState({});
 
     const mentionCandidates = (groupMembers || []).filter(member => {
         const name = member.username || member.display_name || member.name || "";
@@ -107,7 +59,7 @@ export default function ChatPage() {
             (mentionQuery || "").toLowerCase()
         );
     });
-    
+
 
     const handleGroupInputChange = (e) => {
         const value = e.target.value;
@@ -129,6 +81,43 @@ export default function ChatPage() {
 
     const activePeer = chat.activePeer;
 
+    const activePresence = activePeer?.device_id
+        ? peerPresence[activePeer.device_id]
+        : null;
+
+    const isActivePeerOnline = Boolean(activePresence?.is_online);
+
+    const activePeerLastSeen = activePresence?.last_seen;
+
+    useEffect(() => {
+        if (!activePeer?.device_id) return;
+
+        let cancelled = false;
+
+        const loadPresence = async () => {
+            try {
+                const presence = await api.getUserPresence(
+                    activePeer.device_id
+                );
+
+                if (!cancelled) {
+                    setPeerPresence((previous) => ({
+                        ...previous,
+                        [activePeer.device_id]: presence
+                    }));
+                }
+            } catch (error) {
+                console.error("Failed to load presence:", error);
+            }
+        };
+
+        loadPresence();
+
+        return () => {
+            cancelled = true;
+        };
+    }, [activePeer?.device_id]);
+
     useEffect(() => {
         if (!activePeer?.device_id) return;
 
@@ -145,25 +134,34 @@ export default function ChatPage() {
         };
     }, [activePeer?.device_id]);
 
+
     const markPeerMessagesRead = async (peerId) => {
         if (!peerId) return;
 
         try {
+            // Mark incoming messages from this peer as read locally.
             await api.markMessagesReadFromPeer(peerId);
 
-            setMessages(prev =>
-                prev.map(msg =>
-                    msg.sender_id === peerId
-                        ? { ...msg, is_read: true }
-                        : msg
-                )
+            // Update the local message list.
+            chat.setMessages((previousMessages) =>
+                previousMessages.map((message) => {
+                    const isIncoming =
+                        message.sender_id === peerId ||
+                        message.sender_device_id === peerId;
+
+                    return isIncoming
+                        ? { ...message, is_read: true }
+                        : message;
+                })
             );
 
+            // Notify the sender that their messages were read.
             await api.sendReadReceipt(peerId);
         } catch (error) {
-            console.error("Failed to mark messages read:", error);
+            console.error("Failed to mark messages as read:", error);
         }
     };
+
 
     useEffect(() => {
         let unlisten;
@@ -221,23 +219,28 @@ export default function ChatPage() {
     useEffect(() => {
         let unlisten;
 
-        api.onPresenceUpdated((event) => {
-            setUsers((prev) =>
-                prev.map((user) =>
-                    user.id === event.device_id
-                        ? {
-                            ...user,
+        const subscribe = async () => {
+            try {
+                unlisten = await api.onPresenceUpdated((event) => {
+                    setPeerPresence((previous) => ({
+                        ...previous,
+                        [event.device_id]: {
+                            ...(previous[event.device_id] || {}),
                             is_online: event.is_online,
-                            last_seen: event.last_seen,
+                            last_seen: event.last_seen
                         }
-                        : user
-                )
-            );
-        }).then((fn) => {
-            unlisten = fn;
-        });
+                    }));
+                });
+            } catch (error) {
+                console.error("Presence listener error:", error);
+            }
+        };
 
-        return () => unlisten?.();
+        subscribe();
+
+        return () => {
+            unlisten?.();
+        };
     }, []);
 
     const draftType = activeGroup ? "group" : "dm";
@@ -372,23 +375,85 @@ export default function ChatPage() {
     };
 
 
+    const handleMessageReadUpdated = (event) => {
+        console.log("[READ RECEIPT] RAW EVENT:", event);
+
+        const readIds = new Set(event.message_ids || []);
+
+        if (event.message_id) {
+            readIds.add(event.message_id);
+        }
+
+        console.log("[READ RECEIPT] IDs:", [...readIds]);
+
+        if (readIds.size === 0) {
+            console.warn("[READ RECEIPT] No message IDs received");
+            return;
+        }
+
+        chat.setMessages((previousMessages) => {
+            console.log(
+                "[READ RECEIPT] Current message IDs:",
+                previousMessages.map(m => m.id)
+            );
+
+            const updatedMessages = previousMessages.map((message) => {
+                if (readIds.has(message.id)) {
+                    console.log("[READ RECEIPT] MATCHED:", message.id);
+
+                    return {
+                        ...message,
+                        is_read: true,
+                        status: "read"
+                    };
+                }
+
+                return message;
+            });
+
+            return updatedMessages;
+        });
+    };
 
     useEffect(() => {
         let unlisten;
 
-        api.onMessageReadUpdated((event) => {
-            setMessages((prev) =>
-                prev.map((message) =>
-                    message.id === event.message_id
-                        ? { ...message, is_read: true }
-                        : message
-                )
-            );
-        }).then((fn) => {
-            unlisten = fn;
-        });
+        const subscribe = async () => {
+            try {
+                unlisten = await api.onMessageReadUpdated((event) => {
+                    console.log("[READ RECEIPT] EVENT RECEIVED IN REACT:", event);
+                    handleMessageReadUpdated(event);
+                });
+            } catch (error) {
+                console.error("Read receipt listener error:", error);
+            }
+        };
 
-        return () => unlisten?.();
+        subscribe();
+
+        return () => {
+            unlisten?.();
+        };
+    }, []);
+
+    useEffect(() => {
+        let unlisten;
+
+        const subscribe = async () => {
+            try {
+                unlisten = await api.onMessageReadUpdated(
+                    handleMessageReadUpdated
+                );
+            } catch (error) {
+                console.error("Read receipt listener error:", error);
+            }
+        };
+
+        subscribe();
+
+        return () => {
+            unlisten?.();
+        };
     }, []);
 
     useEffect(() => {
@@ -533,8 +598,17 @@ export default function ChatPage() {
         const loadUsers = async () => {
             try {
                 const allUsers = await api.getAllUsers();
+
                 setUsers(allUsers || []);
+
                 console.log('[Chat] Loaded users:', allUsers);
+
+                // ADD THIS
+                console.log(
+                    '[Chat] FULL USERS DATA:',
+                    JSON.stringify(allUsers, null, 2)
+                );
+
             } catch (error) {
                 console.error('[Chat] Failed to load users:', error);
             }
@@ -560,7 +634,6 @@ export default function ChatPage() {
     });
 
     const [showStarredMessages, setShowStarredMessages] = useState(false);
-
     const messageLongPressRef = useRef(null);
 
     const handlePinMessage = async () => {
@@ -736,7 +809,6 @@ export default function ChatPage() {
 
                         console.log("[REACTION] Received:", reaction);
 
-                        // SQLite is the source of truth.
                         await loadReactions();
                     }
                 );
@@ -1137,11 +1209,7 @@ export default function ChatPage() {
         selectedMentions,
         mentionEveryone,
     ]);
-    console.log('[MENTION RESET]', {
-        selectedMentions,
-        mentionEveryone,
-        mentionQuery
-    });
+
     const groupFileInputRef = useRef(null);
     const handleGroupFileSelect = useCallback(async (e) => {
         const file = e.target.files?.[0];
@@ -1720,6 +1788,7 @@ export default function ChatPage() {
         return () => window.removeEventListener('keydown', handleKeyDown);
     }, [contextMenu]);
 
+
     useEffect(() => {
         const globalUnsub = api.onGroupMessageReceived(msg => {
             const previewContent = msg.message_type === 'text'
@@ -2200,27 +2269,6 @@ export default function ChatPage() {
         originalSender?.username ||
         'Unknown';
 
-    function formatLastSeen(value) {
-        if (!value) return "";
-
-        const date = new Date(value);
-
-        if (Number.isNaN(date.getTime())) return "";
-
-        const diff = Math.max(0, Date.now() - date.getTime());
-        const minutes = Math.floor(diff / 60000);
-
-        if (minutes < 1) return "just now";
-        if (minutes < 60) return `${minutes} minutes ago`;
-
-        const hours = Math.floor(minutes / 60);
-
-        if (hours < 24) return `${hours} hours ago`;
-
-        const days = Math.floor(hours / 24);
-
-        return `${days} days ago`;
-    }
 
     return (
         <div className="flex h-full min-h-0 w-full overflow-hidden bg-white text-slate-800">
@@ -2330,22 +2378,33 @@ export default function ChatPage() {
                                             }`}
                                         onClick={() => selectDmPeer(u)}
                                     >
-                                        <div className="relative shrink-0">
-                                            <UserAvatar name={u.username} size={42} avatarUrl={u.avatar_path} />
 
-                                            <span className={`absolute -bottom-0.5 -right-0.5 h-3 w-3 rounded-full border-2 
-                                                 border-white ${u.is_online
+                                        <div className="relative shrink-0">
+                                            <UserAvatar
+                                                name={u.username}
+                                                size={42}
+                                                avatarUrl={u.avatar_path}
+                                            />
+
+                                            <span
+                                                className={`absolute -bottom-0.5 -right-0.5 h-3 w-3 rounded-full border-2 border-white ${(peerPresence[u.device_id]?.is_online ?? u.is_online)
                                                     ? 'bg-emerald-500'
                                                     : 'bg-slate-300'
-                                                }`}
+                                                    }`}
                                             />
                                         </div>
 
                                         <div className="flex min-w-0 flex-1 flex-col gap-1">
-                                            <span className={`truncate text-sm font-semibold ${isActive
-                                                ? 'text-indigo-700'
-                                                : 'text-slate-800'
-                                                }`}>
+                                            <span
+                                                className={`truncate text-sm font-semibold ${isActive ? 'text-indigo-700' : 'text-slate-800'
+                                                    }`}
+                                            >
+                                                {console.log('[SIDEBAR USER]', {
+                                                    id: u.id,
+                                                    username: u.username,
+                                                    device_id: u.device_id,
+                                                    fullObject: u
+                                                })}
                                                 {u.username || 'Unknown'}
                                             </span>
 
@@ -2356,10 +2415,17 @@ export default function ChatPage() {
                                                             ? lm.content?.slice(0, 40)
                                                             : `📎 ${lm.message_type}`
                                                     )
-                                                    : (u.is_online ? 'Online' : 'Offline')
+                                                    : (
+                                                        (peerPresence[u.device_id]?.is_online ?? u.is_online)
+                                                            ? 'Online'
+                                                            : peerPresence[u.device_id]?.last_seen
+                                                                ? `Last seen ${formatLastSeen(peerPresence[u.device_id].last_seen)}`
+                                                                : 'Offline'
+                                                    )
                                                 }
                                             </span>
                                         </div>
+
 
                                         <div className="flex shrink-0 flex-col items-end gap-1">
                                             {lm?.created_at && (
@@ -2417,16 +2483,14 @@ export default function ChatPage() {
                                 const isActive = activeGroup?.id === g.id;
 
                                 return (
-                                    <div
-                                        key={g.id}
+                                    <div key={g.id}
                                         className={`mb-1 flex cursor-pointer items-center gap-3 rounded-xl px-3 py-3 transition-all duration-150 ${isActive
                                             ? 'bg-indigo-50'
                                             : 'hover:bg-slate-50'
                                             }`}
                                         onClick={() => selectGroup(g)}
                                     >
-                                        <div
-                                            className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl text-white shadow-sm"
+                                        <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl text-white shadow-sm"
                                             style={{
                                                 background: g.avatar_color || '#059669'
                                             }}
@@ -2536,11 +2600,7 @@ export default function ChatPage() {
 
                         {groupMessages.map(msg => {
                             const isMine = msg.sender_id === deviceId;
-                            const isMedia =
-                                msg.message_type === 'image' ||
-                                msg.message_type === 'video' ||
-                                msg.message_type === 'file';
-
+                            const isMedia = msg.message_type === 'image' || msg.message_type === 'video' || msg.message_type === 'file';
                             let fileData = null;
 
                             if (isMedia) {
@@ -2602,9 +2662,9 @@ export default function ChatPage() {
                                         status={
                                             !isMine
                                                 ? undefined
-                                                : msg.is_read
+                                                : msg.read_at || msg.is_read
                                                     ? "read"
-                                                    : msg.is_delivered
+                                                    : msg.delivered_at || msg.is_delivered
                                                         ? "delivered"
                                                         : "sent"
                                         }
@@ -2726,7 +2786,7 @@ export default function ChatPage() {
 
                         <div ref={messagesEndRef} />
                     </div>
-                              
+
                     {/* GROUP TYPING INDICATOR */}
                     {activeGroup && (() => {
                         const typingIds = Object.keys(
@@ -3274,17 +3334,22 @@ export default function ChatPage() {
                             <div className="min-w-0">
                                 <div className="truncate text-sm font-semibold text-slate-800"> {displayActivePeerName}</div>
 
-                                <div className="mt-0.5 text-[11px] text-slate-500">
+                                <div className="mt-0.5 flex items-center gap-1.5 text-[11px]">
                                     {activePeer?.is_online ? (
-                                        <span className="text-emerald-600">
-                                            ● Online
-                                        </span>
+                                        <>
+                                            <span className="h-2 w-2 rounded-full bg-emerald-500" />
+                                            <span className="font-medium text-emerald-600">
+                                                Online
+                                            </span>
+                                        </>
                                     ) : activePeer?.last_seen ? (
-                                        <span>
+                                        <span className="text-slate-400">
                                             Last seen {formatLastSeen(activePeer.last_seen)}
                                         </span>
                                     ) : (
-                                        <span>● Offline</span>
+                                        <span className="text-slate-400">
+                                            Offline
+                                        </span>
                                     )}
                                 </div>
                             </div>
@@ -3398,9 +3463,9 @@ export default function ChatPage() {
                                         status={
                                             !isMine
                                                 ? undefined
-                                                : msg.is_read
+                                                : msg.read_at || msg.is_read
                                                     ? "read"
-                                                    : msg.is_delivered
+                                                    : msg.delivered_at || msg.is_delivered
                                                         ? "delivered"
                                                         : "sent"
                                         }
@@ -3409,28 +3474,39 @@ export default function ChatPage() {
                                             <div className="flex max-w-full flex-col gap-2">
 
                                                 {msg.message_type === "image" ? (
-                                                    <img
-                                                        src={displayUrl || ""}
-                                                        alt={fileData.fileName}
-                                                        className=" max-h-80 max-w-[min(360px,65vw)] cursor-zoom-in rounded-xl object-contain"
-                                                        loading="lazy"
-                                                        onClick={() =>
-                                                            setLightbox({
-                                                                url: displayUrl || "",
-                                                                fileName: fileData.fileName,
-                                                            })
-                                                        }
-                                                    />
+                                                    displayUrl ? (
+                                                        <img
+                                                            src={displayUrl}
+                                                            alt={fileData.fileName || "Image attachment"}
+                                                            className="max-h-80 max-w-[min(360px,65vw)] cursor-zoom-in rounded-xl object-contain"
+                                                            loading="lazy"
+                                                            onClick={() =>
+                                                                setLightbox({
+                                                                    url: displayUrl,
+                                                                    fileName: fileData.fileName || "Image",
+                                                                })
+                                                            }
+                                                        />
+                                                    ) : (
+                                                        <div className="flex h-32 w-48 items-center justify-center rounded-xl bg-slate-100 text-sm text-slate-500">
+                                                            Loading image...
+                                                        </div>
+                                                    )
                                                 ) : msg.message_type === "video" ? (
-                                                    <video
-                                                        src={displayUrl || ""}
-                                                        controls
-                                                        className="max-w-full rounded-xl"
-                                                        preload="metadata"
-                                                    />
+                                                    displayUrl ? (
+                                                        <video
+                                                            src={displayUrl}
+                                                            controls
+                                                            className="max-w-full rounded-xl"
+                                                            preload="metadata"
+                                                        />
+                                                    ) : (
+                                                        <div className="flex h-32 w-48 items-center justify-center rounded-xl bg-slate-100 text-sm text-slate-500">
+                                                            Loading video...
+                                                        </div>
+                                                    )
                                                 ) : (
-                                                    <div className="flex max-w-70 items-center gap-3 rounded-xl border border-[#E5EAF2] bg-white/70 px-3 py-3
-                                                        text-sm text-slate-700 ">
+                                                    <div className="flex max-w-70 items-center gap-3 rounded-xl border border-[#E5EAF2] bg-white/70 px-3 py-3 text-sm text-slate-700">
                                                         <FileText
                                                             size={20}
                                                             strokeWidth={2}
@@ -3446,8 +3522,7 @@ export default function ChatPage() {
                                                     <div className="mt-1 flex items-center gap-1">
                                                         <button
                                                             type="button"
-                                                            className=" inline-flex h-8 w-8 items-center justify-center rounded-lg border border-[#E3EAF3]
-                                                            bg-white/80 text-slate-500 transition-all duration-200 hover:bg-white hover:text-[#648FCB] hover:shadow-sm"
+                                                            className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-[#E3EAF3] bg-white/80 text-slate-500 transition-all duration-200 hover:bg-white hover:text-[#648FCB] hover:shadow-sm"
                                                             onClick={() =>
                                                                 handleDownload(
                                                                     displayUrl,
@@ -3467,12 +3542,14 @@ export default function ChatPage() {
                                                     const reply = normalizeReply(msg.reply_to);
 
                                                     return (
-                                                        <div className={` mb-2 rounded-lg border-l-[3px] px-3 py-2
-                                                            ${isMine
-                                                                ? "border-[#85A8D8] bg-white/55"
-                                                                : "border-[#A5B4FC] bg-[#F5F6FC]"
-                                                            }
-                                                        `}>
+                                                        <div
+                                                            className={`mb-2 rounded-lg border-l-[3px] px-3 py-2
+                        ${isMine
+                                                                    ? "border-[#85A8D8] bg-white/55"
+                                                                    : "border-[#A5B4FC] bg-[#F5F6FC]"
+                                                                }
+                    `}
+                                                        >
                                                             <p className="mb-1 text-xs font-semibold text-[#7186B2]">
                                                                 {getReplySender(reply)}
                                                             </p>
@@ -4299,193 +4376,4 @@ export default function ChatPage() {
             )}
         </div>
     );
-}
-
-function NewGroupDialog({ allUsers, deviceId: myDeviceId = '', mode, activeGroup, onClose, onCreate, onAddMember }) {
-    const [groupName, setGroupName] = useState('');
-    const [selected, setSelected] = useState(new Set());
-
-    const toggle = (id) => {
-        setSelected(prev => {
-            const next = new Set(prev);
-            if (next.has(id)) next.delete(id); else next.add(id);
-            return next;
-        });
-    };
-
-    const available = (allUsers || []).filter(u => u.id !== myDeviceId);
-
-    const handleCreate = () => {
-        if (!groupName.trim() || selected.size === 0) return;
-        const ids = Array.from(selected);
-        const names = ids.map(id => available.find(u => u.id === id)?.username || 'User');
-        onCreate(groupName.trim(), ids, names);
-    };
-
-    const handleAdd = () => {
-        const id = Array.from(selected)[0];
-        if (!id) return;
-        const user = available.find(u => u.id === id);
-        if (user) onAddMember(user.id, user.username);
-    };
-
-    return (
-        <div className="fixed inset-0 z-100 flex items-center justify-center bg-slate-900/40 p-4 backdrop-blur-[2px]" onClick={onClose}>
-            <div className="w-full min-w-85 max-w-md rounded-2xl border border-slate-200 bg-white p-5 shadow-2xl [&>h4]:text-base [&>h4]:font-semibold [&>h4]:text-slate-800 [&>p]:mt-2 [&>p]:text-sm [&>p]:leading-6 [&>p]:text-slate-500" onClick={e => e.stopPropagation()}>
-                <h4>{mode === 'add' ? 'Add Member' : 'New Group'}</h4>
-                {mode !== 'add' && (
-                    <input placeholder="Group name…"
-                        value={groupName}
-                        onChange={e => setGroupName(e.target.value)}
-                        className="mb-3 w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-sm text-slate-800 outline-none focus:border-indigo-400"
-                        autoFocus
-                    />
-                )}
-                <div className="max-h-60 overflow-y-auto">
-                    {available.length === 0 && <p className="text-[13px] text-slate-400">No users available</p>}
-                    {available.map(u => (
-                        <label key={u.id} className="flex cursor-pointer items-center gap-2.5 py-1.5">
-                            <input type={mode === 'add' ? 'radio' : 'checkbox'}
-                                name="member"
-                                checked={selected.has(u.id)}
-                                onChange={() => toggle(u.id)}
-                            />
-                            <UserAvatar name={u.username} size={28} avatarUrl={u.avatar_path} />
-                            <span className="text-[13px] text-slate-700">{u.username}</span>
-                        </label>
-                    ))}
-                </div>
-                <div className="mt-5 flex justify-end gap-2">
-                    <button className="border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 p-2 rounded-lg" onClick={onClose}>Cancel</button>
-                    {mode === 'add' ? (
-                        <button className="bg-indigo-600 text-white hover:bg-indigo-700 p-2 rounded-lg" onClick={handleAdd} disabled={selected.size === 0}>Add</button>
-                    ) : (
-                        <button className="bg-indigo-600 text-white hover:bg-indigo-700 p-2 rounded-lg" onClick={handleCreate} disabled={!groupName.trim() || selected.size === 0}>
-                            Create
-                        </button>
-                    )}
-                </div>
-            </div>
-        </div>
-    );
-}
-
-
-
-function ChatBubble({ children, isMine, time, status, starred = false }) {
-    return (
-        <div
-            className={`relative min-w-0 max-w-full rounded-2xl px-4 py-3 text-[13.5px] leading-relaxed shadow-[0_2px_8px_rgba(30,41,59,0.035)] ring-1 ring-inset
-                transition-shadow duration-200 hover:shadow-[0_4px_14px_rgba(30,41,59,0.06)]
-                ${isMine
-                    ? "rounded-br-md bg-sky-100 text-[#334155] ring-[#BAE0FD]"
-                    : "rounded-bl-md bg-white text-[#334155] ring-[#E9EDF3]"
-                }                     
-            `}
-        >
-            {/* Message content */}
-            <div className="whitespace-pre-wrap break-words">
-                {children}
-            </div>
-
-            {/* Timestamp and message metadata */}
-            {time && (
-                <div className="mt-1.5 flex items-center justify-end gap-1.5">
-                    {starred && (
-                        <svg
-                            width="15"
-                            height="15"
-                            viewBox="0 0 24 24"
-                            fill="currentColor"
-                            className="shrink-0 text-amber-500"
-                            aria-label="Starred message"
-                            title="Starred message"
-                        >
-                            <path d="M12 2.5l2.95 5.98 6.6.96-4.78 4.66 1.13 6.58L12 17.57l-5.9 3.11 1.13-6.58-4.78-4.66 6.6-.96L12 2.5z" />
-                        </svg>
-                    )}
-
-                    <span className="text-[10px] font-medium tracking-wide text-[#94A3B8]">
-                        {time}
-                    </span>
-
-                    {isMine && status === "read" && (
-                        <span className="text-[#648FCB]" title="Read">
-                            <svg
-                                width="15"
-                                height="12"
-                                viewBox="0 0 16 12"
-                                fill="none"
-                            >
-                                <path
-                                    d="M1 6L4.5 9.5L10 2"
-                                    stroke="currentColor"
-                                    strokeWidth="1.5"
-                                    strokeLinecap="round"
-                                    strokeLinejoin="round"
-                                />
-                                <path
-                                    d="M6 6L9.5 9.5L15 2"
-                                    stroke="currentColor"
-                                    strokeWidth="1.5"
-                                    strokeLinecap="round"
-                                    strokeLinejoin="round"
-                                />
-                            </svg>
-                        </span>
-                    )}
-
-                    {isMine && status === "sent" && (
-                        <span className="text-[11px] text-[#94A3B8]">✓</span>
-                    )}
-
-                    {isMine && status === "delivered" && (
-                        <span className="text-[11px] text-[#94A3B8]">✓✓</span>
-                    )}
-
-                    {isMine && status === "read" && (
-                        <span className="text-[11px] text-[#34B7F1]">✓✓</span>
-                    )}
-                </div>
-            )}
-        </div>
-    );
-}
-
-
-
-function formatTime(ts) {
-    if (!ts) return '';
-
-    try {
-        const d = new Date(ts);
-
-        if (isNaN(d.getTime())) return '';
-
-        const now = new Date();
-
-        const time = d.toLocaleTimeString([], {
-            hour: '2-digit',
-            minute: '2-digit'
-        });
-
-        if (d.toDateString() === now.toDateString()) {
-            return time;
-        }
-
-        const date = d.toLocaleDateString([], {
-            day: '2-digit',
-            month: 'short',
-            year: d.getFullYear() !== now.getFullYear() ? 'numeric' : undefined
-        });
-
-        return `${date}, ${time}`;
-
-    } catch {
-        return '';
-    }
-}
-
-function getLocalIp() {
-    return null;
 }

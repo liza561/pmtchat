@@ -238,6 +238,17 @@ pub fn get_user(state: State<AppState>, id: String) -> Result<Option<User>, Stri
 }
 
 #[tauri::command]
+pub fn get_user_presence(
+    state: State<AppState>,
+    user_id: String,
+) -> Result<Option<User>, String> {
+    state
+        .db
+        .get_user(&user_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 pub fn get_all_users(state: State<AppState>) -> Result<Vec<User>, String> {
     state.db.get_all_users().map_err(|e| e.to_string())
 }
@@ -573,6 +584,46 @@ pub fn start_signaling<R: Runtime>(
                             Err(e) => {
                                 eprintln!(
                                     "[Pingo] Failed to update delivery status for {}: {}",
+                                    message_id, e
+                                );
+                            }
+                        }
+                    }
+                    SignalingMessage::ReadReceipt {
+                        from,
+                        to,
+                        message_id,
+                    } => {
+                        // Only process receipts addressed to this device.
+                        if to != &local_device_id {
+                            continue;
+                        }
+
+                        println!(
+                            "[READ RECEIPT] Received from {} for message {}",
+                            from,
+                            message_id
+                        );
+
+                        match db.mark_message_read(message_id) {
+                            Ok(_) => {
+                                println!(
+                                    "[READ RECEIPT] Updated message {} as read",
+                                    message_id
+                                );
+
+                                let _ = app_clone.emit(
+                                    "message-read-updated",
+                                    serde_json::json!({
+                                        "message_id": message_id,
+                                        "peer_id": from,
+                                        "status": "read",
+                                    }),
+                                );
+                            }
+                            Err(e) => {
+                                eprintln!(
+                                    "[READ RECEIPT] Failed to update message {}: {}",
                                     message_id, e
                                 );
                             }
@@ -1931,8 +1982,8 @@ pub fn send_group_message(
         message_type: input.message_type.unwrap_or_else(|| "text".into()),
         created_at: now(),
         reply_to: input.reply_to.clone(),
-        mentions: Vec::new(),
-        mention_everyone: false,
+        mentions: input.mentions,
+        mention_everyone: input.mention_everyone,
     };
     state
         .db

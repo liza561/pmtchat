@@ -9,7 +9,7 @@ import { listen as tauriListen } from "@tauri-apps/api/event";
 export const isTauriRuntime = () => {
     return (
         typeof window !== "undefined" &&
-        typeof window.__TAURI_INTERNALS__ !== "undefined" &&
+        typeof window.__TAURI_INTERNALS__ !== "undefined" &&       
         typeof window.__TAURI_INTERNALS__.invoke === "function"
     );
 };
@@ -52,8 +52,6 @@ async function invoke(cmd, args = {}) {
         }
 
         const result = await tauriInvoke(cmd, args);
-
-        console.log(`[Tauri IPC SUCCESS] ${cmd}`, result);
 
         return result;
 
@@ -111,7 +109,8 @@ export const getNewMessagesSince = (peerId, since) => invoke('get_new_messages_s
 export const markMessageRead = (messageId) => invoke('mark_message_read', { messageId });
 export const markMessagesReadFromPeer = (peerId) => invoke('mark_messages_read_from_peer', { peerId });
 export const sendReadReceipt= (peerId) => invoke("send_read_receipt", { peerId });
-export const onReadReceipt= (callback) => listen("read-receipt", (event) => callback(event.payload));
+export const onReadReceipt = (callback) =>
+    listen("read-receipt", callback);
 export const getUnreadCount = () => invoke('get_unread_count');
 export const getUnreadCountFromPeer = (peerId) => invoke('get_unread_count_from_peer', { peerId });
 export const getLastMessages = () => invoke('get_last_messages');

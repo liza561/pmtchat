@@ -99,6 +99,7 @@ pub fn run() {
             commands::start_signaling,
             commands::register_peer,
             commands::send_signaling_message,
+            commands::get_user_presence,
             // Encryption commands
             commands::establish_session,
             commands::encrypt_message,
